@@ -1346,16 +1346,13 @@ class SimulatorGroup:
                 time.sleep(1)
 
             # Terminate any remaining processes and close queues
+            forceKilledProcesses = False
             for p in processes:
                 if p.is_alive():
-                    if self.strictCleanup:
-                        raise RuntimeError(
-                            f"SimulatorGroup worker {p.pid} failed to terminate cleanly. Worker logs:\n{extractLogQueue(p)}"
-                        )
-                    else:
-                        warnings.warn(
-                            f"Forcefully killing SimulatorGroup worker {p.pid}. Worker logs:\n{extractLogQueue(p)}"
-                        )
+                    forceKilledProcesses = True
+                    warnings.warn(
+                        f"Forcefully killing SimulatorGroup worker {p.pid}. Worker logs:\n{extractLogQueue(p)}"
+                    )
                     p.terminate()
 
             for p in processes:
@@ -1363,6 +1360,11 @@ class SimulatorGroup:
 
             jobQueue.close()
             resultQueue.close()
+
+            if self.strictCleanup and forceKilledProcesses:
+                raise RuntimeError(
+                    "strictCleanup enabled and processes were force killed."
+                )
 
 
 def simulatorGroupHelper(
