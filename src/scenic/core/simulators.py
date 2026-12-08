@@ -1112,7 +1112,8 @@ class SimulatorGroup:
         returnFinalState=False,
         returnTrajectory=False,
         returnBytes=False,
-        timeout=30,
+        timeout=60,
+        strictCleanup=True,
     ):
         if numWorkers <= 0:
             raise ValueError("`numWorkers` must be at least 1.")
@@ -1136,6 +1137,7 @@ class SimulatorGroup:
         self.returnTrajectory = returnTrajectory
         self.returnBytes = returnBytes
         self.timeout = timeout
+        self.strictCleanup = strictCleanup
 
     def _jobName(self, jobId):
         return f"Scene{jobId}"
@@ -1346,9 +1348,14 @@ class SimulatorGroup:
             # Terminate any remaining processes and close queues
             for p in processes:
                 if p.is_alive():
-                    warnings.warn(
-                        f"Forcefully killing SimulatorGroup worker {p.pid}. Worker logs:\n{extractLogQueue(p)}"
-                    )
+                    if self.strictCleanup:
+                        raise RuntimeError(
+                            f"SimulatorGroup worker {p.pid} failed to terminate cleanly. Worker logs:\n{extractLogQueue(p)}"
+                        )
+                    else:
+                        warnings.warn(
+                            f"Forcefully killing SimulatorGroup worker {p.pid}. Worker logs:\n{extractLogQueue(p)}"
+                        )
                     p.terminate()
 
             for p in processes:
@@ -1369,6 +1376,9 @@ def simulatorGroupHelper(
     returnTrajectory,
     returnBytes,
 ):
+    # Reset process group id to ensure signals are localized
+    os.setpgid(0, 0)
+
     # Prevent resultQueue from blocking us from exiting the process.
     resultQueue.cancel_join_thread()
 
