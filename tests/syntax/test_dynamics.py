@@ -2251,6 +2251,43 @@ def test_record():
     )
 
 
+def test_record_keys():
+    scenario = compileScenic(
+        """
+        i = 0
+        record 42 as f"record_{i}"
+        """
+    )
+    result = sampleResult(scenario, maxSteps=1)
+    assert "record_0" in result.records
+
+
+def test_record_keys_multiple():
+    scenario = compileScenic(
+        """
+        behavior Foo():
+            for i in range(2):
+                self.position = self.position + 2@0
+                wait
+        ego = new Object with behavior Foo
+        i = 0
+        record ego.position[i] as f"position_{i}"
+        record ego.position[i+1] as f"position_{i+1}"
+        record ego.position[:2] as "position_true"
+        """
+    )
+    result = sampleResult(scenario, maxSteps=4)
+    assert "position_0" in result.records
+    assert "position_1" in result.records
+    for position_0, position_1, position_true in zip(
+        result.records["position_0"][:],
+        result.records["position_1"][:],
+        result.records["position_true"],
+    ):
+        assert position_0[1] == position_true[1][0]
+        assert position_1[1] == position_true[1][1]
+
+
 ## lastActions Property
 def test_lastActions():
     scenario = compileScenic(
