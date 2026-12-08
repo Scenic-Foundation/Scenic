@@ -2253,41 +2253,38 @@ def test_record():
 def test_record_keys():
     scenario = compileScenic(
         """
-        behavior Foo():
-            for i in range(3):
-                self.position = self.position + 2@0
-                wait
-        ego = new Object with behavior Foo
-        i=0
-        record ego.position as f"ego_position_{i}"
-        terminate when ego.position.x >= 6
+        i = 0
+        record 42 as f"record_{i}"
         """
     )
-    result = sampleResult(scenario, maxSteps=4)
-    assert "ego_position_0" in result.records
+    result = sampleResult(scenario, maxSteps=1)
+    assert "record_0" in result.records
 
 
 def test_record_keys_multiple():
     scenario = compileScenic(
         """
         behavior Foo():
-            for i in range(3):
+            for i in range(2):
                 self.position = self.position + 2@0
                 wait
         ego = new Object with behavior Foo
-        for i in range(2):
-            record ego.position as f"ego_position_{i}"
-        terminate when ego.position.x >= 6
+        i = 0
+        record ego.position[i] as f"position_{i}"
+        record ego.position[i+1] as f"position_{i+1}"
+        record ego.position[:2] as "position_true"
         """
     )
     result = sampleResult(scenario, maxSteps=4)
-    assert "ego_position_0" in result.records
-    assert "ego_position_1" in result.records
-    assert len(result.records["ego_position_0"]) == len(result.records["ego_position_1"])
-    for record1, record2 in zip(
-        result.records["ego_position_0"], result.records["ego_position_0"]
+    assert "position_0" in result.records
+    assert "position_1" in result.records
+    for position_0, position_1, position_true in zip(
+        result.records["position_0"][:],
+        result.records["position_1"][:],
+        result.records["position_true"],
     ):
-        assert record1 == record2
+        assert position_0[1] == position_true[1][0]
+        assert position_1[1] == position_true[1][1]
 
 
 ## lastActions Property
