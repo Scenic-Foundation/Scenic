@@ -2,7 +2,7 @@ import ast
 from copy import copy
 from enum import IntFlag, auto
 import itertools
-from typing import Any, Callable, List, Literal, Optional, Tuple, Union
+from typing import Any, Callable, Dict, List, Literal, Optional, Tuple, Union
 
 from scenic.core.errors import ScenicParseError, getText
 import scenic.syntax.ast as s
@@ -1163,10 +1163,15 @@ class ScenicToPythonTransformer(Transformer):
 
     def visit_Require(self, node: s.Require):
         prob = node.prob
-        if prob is not None and not 0 <= prob <= 1:
-            raise self.makeSyntaxError("probability must be between 0 and 1", node)
+        if prob is not None:
+            if not 0 <= prob <= 1:
+                raise self.makeSyntaxError("probability must be between 0 and 1", node)
+            kwargs = {"prob": ast.Constant(prob)}
+        else:
+            kwargs = {}
+
         return self.createRequirementLike(
-            "require", node.cond, node.lineno, node.name, prob
+            "require", node.cond, node.lineno, node.name, kwargs
         )
 
     def visit_RequireMonitor(self, node: s.RequireMonitor):
@@ -1201,6 +1206,28 @@ class ScenicToPythonTransformer(Transformer):
     @context(Context.DYNAMIC)
     def visit_Wait(self, node: s.Wait):
         return self.generateInvocation(node, ast.Constant(()))
+
+    @context(Context.DYNAMIC)
+    def visit_WaitFor(self, node: s.WaitFor):
+        modifier = ast.Call(
+            func=ast.Name("Modifier", loadCtx),
+            args=[
+                ast.Constant("for"),
+                self.visit(node.duration.value),
+                ast.Constant(node.duration.unitStr),
+            ],
+            keywords=[],
+        )
+        return self.makeDoLike(node, [], modifier=modifier)
+
+    @context(Context.DYNAMIC)
+    def visit_WaitUntil(self, node: s.WaitUntil):
+        modifier = ast.Call(
+            func=ast.Name("Modifier", loadCtx),
+            args=[ast.Constant("until"), ast.Lambda(noArgs, self.visit(node.cond))],
+            keywords=[],
+        )
+        return self.makeDoLike(node, [], modifier=modifier)
 
     @context(Context.DYNAMIC)
     def visit_Terminate(self, node: s.Terminate):
@@ -1270,9 +1297,11 @@ class ScenicToPythonTransformer(Transformer):
             ),
         )
 
+    @context(Context.DYNAMIC)
     def visit_DoChoose(self, node: s.DoChoose):
         return self.makeDoLike(node, node.elts, schedule="choose")
 
+    @context(Context.DYNAMIC)
     def visit_DoShuffle(self, node: s.DoChoose):
         return self.makeDoLike(node, node.elts, schedule="shuffle")
 
@@ -1322,7 +1351,28 @@ class ScenicToPythonTransformer(Transformer):
 
     @context(Context.TOP_LEVEL)
     def visit_Record(self, node: s.Record):
-        return self.createRequirementLike("record", node.value, node.lineno, node.name)
+        if node.name and node.recorder:
+            raise self.makeSyntaxError(
+                'cannot use both "as" and "to" in "record" statement', node
+            )
+        kwargs = {}
+        if node.recorder:
+            kwargs["recorder"] = self.visit(node.recorder)
+        if node.period:
+            elts = [self.visit(node.period.value), ast.Constant(node.period.unitStr)]
+            kwargs["period"] = ast.Tuple(elts, loadCtx)
+        if node.delay:
+            elts = [self.visit(node.delay.value), ast.Constant(node.delay.unitStr)]
+            kwargs["delay"] = ast.Tuple(elts, loadCtx)
+        if node.name:
+            if isinstance(node.name, ast.AST):
+                node.name = self.visit(node.name)
+            else:
+                node.name = ast.Constant(node.name)
+            
+        return self.createRequirementLike(
+            "record", node.value, node.lineno, node.name, kwargs
+        )
 
     @context(Context.TOP_LEVEL)
     def visit_RecordInitial(self, node: s.RecordInitial):
@@ -1354,36 +1404,39 @@ class ScenicToPythonTransformer(Transformer):
         body: ast.AST,
         lineno: int,
         name: Optional[str] = None,
-        prob: Optional[float] = None,
+        kwargs: Dict[str, Union[Tuple[ast.AST, ...], ast.AST]] = {},
     ):
         """Create a call to a function that implements requirement-like features, such as `record` and `terminate when`.
 
         Args:
-            functionName (str): Name of the requirement-like function to call. Its signature must be `(reqId: int, body: () -> bool, lineno: int, name: str | None)`
+            functionName (str): Name of the requirement-like function to call. Its signature
+                must be `(reqId: int, body: () -> bool, lineno: int, name: str | None)`
             body (ast.AST): AST node to evaluate for checking the condition
             lineno (int): Line number in the source code
             name (Optional[str], optional): Optional name for requirements. Defaults to None.
-            prob (Optional[float], optional): Optional probability for requirements. Defaults to None.
+            kwargs: Optional keyword arguments.
         """
         propTransformer = PropositionTransformer(self.filename)
         newBody, self.nextSyntaxId = propTransformer.transform(body, self.nextSyntaxId)
         newBody = self.visit(newBody)
         requirementId = self._register_requirement_syntax(body)
 
+        keywords = []
+        for datum, node in kwargs.items():
+            if isinstance(node, tuple):
+                node = ast.Tuple(*node)
+            keywords.append(ast.keyword(arg=datum, value=node))
+
         return ast.Expr(
             value=ast.Call(
                 func=ast.Name(functionName, loadCtx),
                 args=[
-                    ast.Constant(requirementId),  # requirement IDre
+                    ast.Constant(requirementId),  # requirement ID
                     newBody,  # body
                     ast.Constant(lineno),  # line number
-                    ast.Constant(name),  # requirement name
+                    name if isinstance(name, ast.AST) else ast.Constant(name),  # requirement name
                 ],
-                keywords=(
-                    [ast.keyword(arg="prob", value=ast.Constant(prob))]
-                    if prob is not None
-                    else []
-                ),
+                keywords=keywords,
             )
         )
 
@@ -1418,6 +1471,9 @@ class ScenicToPythonTransformer(Transformer):
 
     # Instance & Specifier
 
+    # N.B. We can't use @context(Context.TOP_LEVEL) here because we actually
+    # allow `new Point` anywhere; we'll catch `new Object` inside behaviors in
+    # the veneer object registration code.
     def visit_New(self, node: s.New):
         return ast.Call(
             func=ast.Name(id="new", ctx=loadCtx),

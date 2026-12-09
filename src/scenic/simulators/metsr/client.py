@@ -1,630 +1,312 @@
-import datetime
+"""Small client for the METS-R SIM WebSocket protocol.
+
+This is the only module which knows the names of the fields METS-R sends and receives.
+It covers just what the Scenic interface needs, using the same method names as the full
+METS-R client, and supports only the current protocol
+(messages with ``messageType`` and lower-case ``status`` fields).
+"""
+
+from dataclasses import dataclass
 import json
 import time
-import threading
+from typing import Optional, Tuple
 
-
+from websockets.exceptions import ConnectionClosed, InvalidHandshake
 from websockets.sync.client import connect
+
+# Vehicle state METS-R uses for a private vehicle which has no trip.
+_NO_TRIP = -1
+
+
+class METSRError(RuntimeError):
+    """METS-R rejected a request, stopped responding, or could not be reached."""
+
+
+@dataclass(frozen=True)
+class VehicleState:
+    """State of one private vehicle."""
+
+    id: int
+    position: Tuple[float, float, float]  #: Middle of the front bumper, at road level.
+    bearing: float  #: Degrees clockwise from North (+Y).
+    speed: float  #: Meters per second.
+    on_road: bool  #: Whether the vehicle is in traffic, on a road or a connector.
+    queued_road: Optional[str]  #: Road the vehicle is waiting to enter, if any.
+    has_trip: bool  #: False once the vehicle has reached its destination.
+
+    @property
+    def arrived(self):
+        return not self.has_trip and not self.on_road
+
+    @property
+    def stranded(self):
+        """Whether the vehicle has a trip but is neither in traffic nor waiting to enter.
+
+        METS-R reports success for a trip even if it picked an origin road which vehicles
+        cannot depart from. Such a vehicle never moves.
+        """
+        return self.has_trip and not self.on_road and self.queued_road is None
 
 
 class METSRClient:
+    """Connection to a METS-R server running in synchronized mode.
 
-    def __init__(self, host, port, sim_folder = None, manager = None,
-        max_connection_attempts = 5, timeout = 30, verbose = False):
-        super().__init__()
+    METS-R accepts a single client at a time. All coordinates are those of the map file.
 
-        # Websocket config
-        self.host = host
-        self.port = port
-        self.uri = f"ws://{host}:{port}"
+    Args:
+        host: Host the server is running on.
+        port: Port the server is listening on.
+        connect_timeout: Seconds to keep trying to connect, as the server may be starting.
+        timeout: Seconds to wait for a reply, or for the simulation to advance, before
+            giving up and closing the connection.
+        verbose: Whether to print every message sent and received.
+    """
 
-        self.sim_folder = sim_folder # this is required for open the visualization server
-        self.state = "connecting"
-        self.timeout = timeout  # time out for resending the same message if no response
+    # How long to wait for a step to be announced before asking for the current tick.
+    _POLL_INTERVAL = 0.1
+
+    def __init__(self, host, port, connect_timeout=30, timeout=60, verbose=False):
+        self.timeout = timeout
         self.verbose = verbose
-        self._messagesLog = []
+        self.current_tick = None  #: Number of ticks since the simulation was last reset.
+        self._socket = self._connect(f"ws://{host}:{port}", connect_timeout)
+        try:
+            # METS-R does not always greet a client which reconnects, so rather than wait
+            # for a greeting we ask for the tick, which is negative until METS-R is ready.
+            deadline = time.monotonic() + timeout
+            while (tick := self._request("tick")["tick"]) < 0:
+                if time.monotonic() > deadline:
+                    raise METSRError("METS-R did not finish starting")
+                time.sleep(self._POLL_INTERVAL)
+            self.current_tick = tick
+        except BaseException:
+            self.close()
+            raise
 
-        # a pointer to the manager, for HPC usage that one manager controls multiple clients
-        self.manager = manager
-
-        # visualization server and event
-        self.viz_server = None
-        self.viz_event = None
- 
-        # Track the tick of the corresponding simulator
-        self.current_tick = None
-
-        # Establish connection
-        failed_attempts = 0
-        while True:
-            try:
-                self.ws = connect(self.uri)
-                self.state = "connected"
-                if self.verbose:
-                    print(f"Connected to {self.uri}")
-                break
-            except ConnectionRefusedError:
-                print(f"Attempt to connect to {self.uri} failed. "
-                      f"Waiting for 10 seconds before trying again... "
-                      f"({max_connection_attempts - failed_attempts} attempts remaining)")
-                failed_attempts += 1
-                if failed_attempts >= max_connection_attempts:
-                    self.state = "failed"
-                    raise RuntimeError("Could not connect to METS-R Sim")
-                time.sleep(10)
-
-        # Ensure server is initialized by waiting to receive an initial packet
-        # (could be ANS_ready or a heartbeat)
-        self.receive_msg(ignore_heartbeats=False)
-
-        self.lock = threading.Lock()
-
-    def send_msg(self, msg):
-        if self.verbose:
-            self._logMessage("SENT", msg)
-        self.ws.send(json.dumps(msg))
-
-    def receive_msg(self, ignore_heartbeats, waiting_forever = True):
-        start_time = time.time()
-        while True:
-            raw_msg = self.ws.recv(timeout = self.timeout)
-
-            # Decode the json string
-            msg = json.loads(str(raw_msg))
-
-            if self.verbose:
-                self._logMessage("RECEIVED", msg)
-            
-            # EVERY decoded msg must have a TYPE field
-            assert "TYPE" in msg.keys(), "No type field in received message"
-            assert msg["TYPE"].split("_")[0] in {"STEP", "ANS", "CTRL", "ATK"}, "Uknown message type: " + str(msg["TYPE"])
-
-            # Allow tick()
-            if msg["TYPE"] in {"ANS_ready"}:
-                self.current_tick = 0
-                continue
-
-            # Return decoded message, if it's not an ignored heartbeat
-            if not ignore_heartbeats or msg["TYPE"] != "STEP":
-                return msg
-            
-            if time.time() - start_time > self.timeout and not waiting_forever:
-                print("Timeout while waiting for message.")
-                return None
-            
-    def send_receive_msg(self, msg, ignore_heartbeats, max_attempts=5): 
-        with self.lock:
-            res = None
-            num_attempts = 0
-            try:
-                while res is None:
-                    num_attempts += 1
-                    self.send_msg(msg)
-                    if(max_attempts > 0):
-                        res = self.receive_msg(ignore_heartbeats=ignore_heartbeats, waiting_forever=False)
-                        if num_attempts >= max_attempts:
-                            print(f"Failed to receive response after {max_attempts} attempts")
-                            break
-                    else:
-                        res = self.receive_msg(ignore_heartbeats=ignore_heartbeats, waiting_forever=True)
-            except KeyboardInterrupt:
-                print("\nKeyboardInterrupt detected. Stopping the current operation but keeping the server active.")
-                # Reset state or resources if necessary to allow future operations
-                return None  # Return None to indicate the operation was interrupted
-            except Exception as e:
-                print(f"An unexpected error occurred: {e}")
-                # Optional: Handle other types of exceptions if needed
-            return res
-
-    def tick(self, step_num = 1, wait_forever = False):
-        assert self.current_tick is not None, "self.current_tick is None. Reset should be called first"
-        msg = {"TYPE": "STEP", "TICK": self.current_tick, "NUM": step_num}
-        self.send_msg(msg)
-
-        while True:
-            # Move through messages until we get to an up to date heartbeat
-            res = self.receive_msg(ignore_heartbeats=False, waiting_forever=wait_forever)
-
-            assert res["TYPE"] == "STEP", res["TYPE"]
-            if res["TICK"] == self.current_tick + step_num:
-                break
-
-        self.current_tick = res["TICK"]
-   
-    # QUERY: inspect the state of the simulator
-    # By default query public vehicles
-    def query_vehicle(self, id = None, private_veh = False, transform_coords = False):
-        msg = {"TYPE": "QUERY_vehicle"}
-        if id is not None:
-            msg["DATA"] = []
-            if not isinstance(id, list):
-                id = [id]
-            if not isinstance(private_veh, list):
-                private_veh = [private_veh] * len(id)
-            if not isinstance(transform_coords, list):
-                transform_coords = [transform_coords] * len(id)
-            for veh_id, prv, tran in zip(id, private_veh, transform_coords):
-                msg["DATA"].append({"vehID": veh_id, "vehType": prv, "transformCoord": tran})
-
-        res = self.send_receive_msg(msg, ignore_heartbeats=True)
-        assert res["TYPE"] == "ANS_vehicle", res["TYPE"]
-        return res
- 
-    # query taxi
-    def query_taxi(self, id = None):
-        my_msg = {"TYPE": "QUERY_taxi"}
-        if id is not None:
-            my_msg['DATA'] = []
-            if not isinstance(id, list):
-                id = [id]
-            for i in id:
-                my_msg['DATA'].append(i)
-
-        res = self.send_receive_msg(my_msg, ignore_heartbeats=True)
-        assert res["TYPE"] == "ANS_taxi", res["TYPE"]
-        return res
-        
-    # query bus
-    def query_bus(self, id = None):
-        my_msg = {"TYPE": "QUERY_bus"}
-        if id is not None:
-            my_msg['DATA'] = []
-            if not isinstance(id, list):
-                id = [id]
-            for i in id:
-                my_msg['DATA'].append(i)      
-        res = self.send_receive_msg(my_msg, ignore_heartbeats=True)
-        assert res["TYPE"] == "ANS_bus", res["TYPE"]
-        return res
-
-        
-    # query road
-    def query_road(self, id = None):
-        my_msg = {"TYPE": "QUERY_road"}
-        if id is not None:
-            my_msg['DATA'] = []
-            if not isinstance(id, list):
-                id = [id]
-            for i in id:
-                my_msg['DATA'].append(i)
-        res = self.send_receive_msg(my_msg, ignore_heartbeats=True)
-        assert res["TYPE"] == "ANS_road", res["TYPE"]
-        return res
-
-    # query zone
-    def query_zone(self, id = None):
-        my_msg = {"TYPE": "QUERY_zone"}
-        if id is not None:
-            my_msg['DATA'] = []
-            if not isinstance(id, list):
-                id = [id]
-            for i in id:
-                my_msg['DATA'].append(i)     
-        res = self.send_receive_msg(my_msg, ignore_heartbeats=True)
-        assert res["TYPE"] == "ANS_zone", res["TYPE"] 
-        return res
-
-    # query signal
-    def query_signal(self, id = None):
-        my_msg = {"TYPE": "QUERY_signal"}
-        if id is not None:
-            my_msg['DATA'] = []
-            if not isinstance(id, list):
-                id = [id]
-            for i in id:
-                my_msg['DATA'].append(i)
-        res = self.send_receive_msg(my_msg, ignore_heartbeats=True)
-        assert res["TYPE"] == "ANS_signal", res["TYPE"]
-        return res
-    
-    # query chargingStation
-    def query_chargingStation(self, id = None):
-        my_msg = {"TYPE": "QUERY_chargingStation"}
-        if id is not None:
-            my_msg['DATA'] = []
-            if not isinstance(id, list):
-                id = [id]
-            for i in id:
-                my_msg['DATA'].append(i)      
-        res = self.send_receive_msg(my_msg, ignore_heartbeats=True)
-        assert res["TYPE"] == "ANS_chargingStation", res["TYPE"]
-        return res
-    
-    # query vehicleID within the co-sim road
-    def query_coSimVehicle(self):
-        my_msg = {"TYPE": "QUERY_coSimVehicle"}
-        res = self.send_receive_msg(my_msg, ignore_heartbeats=True)
-        assert res["TYPE"] == "ANS_coSimVehicle", res["TYPE"]
-        return res
-    
-
-    # CONTROL: change the state of the simulator
-    # generate a vehicle trip between origin and destination zones
-    def generate_trip(self, vehID, origin = -1, destination = -1):
-        msg = {"TYPE": "CTRL_generateTrip", "DATA": []}
-        if not isinstance(vehID, list):
-            vehID = [vehID]
-        if not isinstance(origin, list):
-            origin = [origin] * len(vehID)
-        if not isinstance(destination, list):
-            destination = [destination] * len(vehID)
-
-        assert len(vehID) == len(origin) == len(destination), "Length of vehID, origin, and destination must be the same"
-        for vehID, origin, destination in zip(vehID, origin, destination):
-            msg["DATA"].append({"vehID": vehID, "orig": origin, "dest": destination})
-
-        res = self.send_receive_msg(msg, ignore_heartbeats=True)
-
-        assert res["TYPE"] == "CTRL_generateTrip", res["TYPE"]
-        assert res["CODE"] == "OK", res["CODE"]
-        return res
-    
-    # generate a vehicle trip between origin and destination roads
-    def generate_trip_between_roads(self, vehID, origin, destination):
-        msg = {"TYPE": "CTRL_genTripBwRoads", "DATA": []}
-        if not isinstance(vehID, list):
-            vehID = [vehID]
-        if not isinstance(origin, list):
-            origin = [origin] * len(vehID)
-        if not isinstance(destination, list):
-            destination = [destination] * len(vehID)
-
-        assert len(vehID) == len(origin) == len(destination), "Length of vehID, origin, and destination must be the same"
-        for vehID, origin, destination in zip(vehID, origin, destination):
-            msg["DATA"].append({"vehID": vehID, "orig": origin, "dest": destination})
-
-        res = self.send_receive_msg(msg, ignore_heartbeats=True)
-
-        assert res["TYPE"] == "CTRL_genTripBwRoads", res["TYPE"]
-        assert res["CODE"] == "OK", res["CODE"]
-        return res
-
-
-    # set the road for co-simulation
-    def set_cosim_road(self, roadID):
-        msg = {
-                "TYPE": "CTRL_setCoSimRoad",
-                "DATA": [] 
-              }
-        if not isinstance(roadID, list):
-            roadID = [roadID]
-        for i in roadID:
-            msg['DATA'].append(i)
-        res = self.send_receive_msg(msg, ignore_heartbeats=True)
-        assert res["TYPE"] == "CTRL_setCoSimRoad", res["TYPE"]
-        assert res["CODE"] == "OK", res["CODE"]
-        return res
-    
-    # release the road for co-simulation
-    def release_cosim_road(self, roadID):
-        msg = {
-                "TYPE": "CTRL_releaseCoSimRoad",
-                "DATA": [] 
-              }
-        if not isinstance(roadID, list):
-            roadID = [roadID]
-        for i in roadID:
-            msg['DATA'].append(i)
-        res = self.send_receive_msg(msg, ignore_heartbeats=True)
-        assert res["TYPE"] == "CTRL_releaseCoSimRoad", res["TYPE"]
-        assert res["CODE"] == "OK", res["CODE"]
-        return res
-        
-    # teleport vehicle to a target location specified by road and coordiantes, only work when the road is a cosim road
-    def teleport_cosim_vehicle(self, vehID, roadID, x, y, private_veh = False, transform_coords = False):
-        msg = {
-                "TYPE": "CTRL_teleportCoSimVeh",
-                "DATA": []
-                }
-        if not isinstance(vehID, list):
-            vehID = [vehID]
-            roadID = [roadID]
-            x = [x]
-            y = [y]
-        if not isinstance(private_veh, list):
-            private_veh = [private_veh] * len(vehID)
-        if not isinstance(transform_coords, list):
-            transform_coords = [transform_coords] * len(vehID)
-        for vehID, roadID, x, y, private_veh, transform_coords in zip(vehID, roadID, x, y, private_veh, transform_coords):
-            msg["DATA"].append({"vehID": vehID, "roadID": roadID, "x": x, "y": y, "vehType": private_veh, "transformCoord": transform_coords})
-        res = self.send_receive_msg(msg, ignore_heartbeats=True)
-        assert res["TYPE"] == "CTRL_teleportCoSimVeh", res["TYPE"]
-        assert res["CODE"] == "OK", res["CODE"]
-        return res
-    
-    # teleport vehicle to a target location specified by road, lane, and distance to the downstream junction
-    def teleport_trace_replay_vehicle(self, vehID, roadID, laneID, dist, private_veh = False):
-        msg = {
-                "TYPE": "CTRL_teleportTraceReplayVeh",
-                "DATA": []
-                }
-        if not isinstance(vehID, list):
-            vehID = [vehID]
-            roadID = [roadID]
-            laneID = [laneID]
-            dist = [dist]
-        if not isinstance(private_veh, list):
-            private_veh = [private_veh] * len(vehID)
-        for vehID, roadID, laneID, dist, private_veh in zip(vehID, roadID, laneID, dist, private_veh):
-            msg["DATA"].append({"vehID": vehID, "roadID": roadID, "laneID": laneID, "dist": dist, "vehType": private_veh})
-        res = self.send_receive_msg(msg, ignore_heartbeats=True)
-        assert res["TYPE"] == "CTRL_teleportTraceReplayVeh", res["TYPE"]
-        assert res["CODE"] == "OK", res["CODE"]
-        return res
-    
-    # enter the next road
-    def enter_next_road(self, vehID, private_veh = False):
-        msg = {
-                "TYPE": "CTRL_enterNextRoad",
-                "DATA": []
-                }
-        if not isinstance(vehID, list):
-            vehID = [vehID]
-        if not isinstance(private_veh, list):
-            private_veh = [private_veh] * len(vehID)
-        
-        for vehID, private_veh in zip(vehID, private_veh):
-            msg["DATA"].append({"vehID": vehID, "vehType": private_veh})
-
-        res = self.send_receive_msg(msg, ignore_heartbeats=True)
-        assert res["TYPE"] == "CTRL_enterNextRoad", res["TYPE"]
-        assert res["CODE"] == "OK", res["CODE"]
-        return res
-    
-    # control vehicle with specified acceleration  
-    def control_vehicle(self, vehID, acc, private_veh = False):
-        msg = {
-                "TYPE": "CTRL_controlVeh",
-                "DATA": []
-                }
-        if not isinstance(vehID, list):
-            vehID = [vehID]
-            acc = [acc]
-        if not isinstance(private_veh, list):
-            private_veh = [private_veh] * len(vehID)
-        for vehID, acc, private_veh in zip(vehID, acc, private_veh):
-            msg["DATA"].append({"vehID": vehID, "vehType": private_veh, "acc": acc})
-        res = self.send_receive_msg(msg, ignore_heartbeats=True)
-        assert res["TYPE"] == "CTRL_controlVeh", res["TYPE"]
-        assert res["CODE"] == "OK", res["CODE"]
-        return res
-    
-    # update the sensor type of specified vehicle
-    def update_vehicle_sensor_type(self, vehID, sensorType, private_veh = False):
-        msg = {
-                "TYPE": "CTRL_updateVehicleSensorType",
-                "DATA": []
-                }
-        if not isinstance(vehID, list):
-            vehID = [vehID]
-        if not isinstance(private_veh, list):
-            private_veh = [private_veh] * len(vehID)
-        if not isinstance(sensorType, list):
-            sensorType = [sensorType] * len(vehID)
-        for vehID, sensorType, private_veh in zip(vehID, sensorType, private_veh):
-            msg["DATA"].append({"vehID": vehID, "sensorType": sensorType, "vehType": private_veh})
-        res = self.send_receive_msg(msg, ignore_heartbeats=True)
-        assert res["TYPE"] == "CTRL_updateVehicleSensorType", res["TYPE"]
-        assert res["CODE"] == "OK", res["CODE"]
-        return res
-    
-    # dispatch taxi
-    def dispatch_taxi(self, vehID, orig, dest, num):
-        msg = {
-                "TYPE": "CTRL_dispatchTaxi",
-                "DATA": []
-                }
-        if not isinstance(vehID, list):
-            vehID = [vehID]
-        if not isinstance(orig, list):
-            orig = [orig] * len(vehID)
-        if not isinstance(dest, list):
-            dest = [dest] * len(vehID)
-        if not isinstance(num, list):
-            num = [num] * len(vehID)
-
-        for vehID, orig, dest, num in zip(vehID, orig, dest, num):
-            msg["DATA"].append({"vehID": vehID, "orig": orig, "dest": dest, "num": num})
-        res = self.send_receive_msg(msg, ignore_heartbeats=True)
-        assert res["TYPE"] == "CTRL_dispatchTaxi", res["TYPE"]
-        assert res["CODE"] == "OK", res["CODE"]
-        return res
-    
-    def dispatch_taxi_between_roads(self, vehID, orig, dest, num):
-        msg = {
-                "TYPE": "CTRL_dispTaxiBwRoads",
-                "DATA": []
-                }
-        if not isinstance(vehID, list):
-            vehID = [vehID]
-        if not isinstance(orig, list):
-            orig = [orig] * len(vehID)
-        if not isinstance(dest, list):
-            dest = [dest] * len(vehID)
-        if not isinstance(num, list):
-            num = [num] * len(vehID)
-
-        for vehID, orig, dest, num in zip(vehID, orig, dest, num):
-            msg["DATA"].append({"vehID": vehID, "orig": orig, "dest": dest, "num": num})
-        res = self.send_receive_msg(msg, ignore_heartbeats=True)
-        assert res["TYPE"] == "CTRL_dispTaxiBwRoads", res["TYPE"]
-        assert res["CODE"] == "OK", res["CODE"]
-        return res
-    
-    def add_taxi_requests(self, zoneID, dest, num):
-        msg = {
-                "TYPE": "CTRL_addTaxiRequests",
-                "DATA": []
-                }
-        if not isinstance(zoneID, list):
-            zoneID = [zoneID]
-        if not isinstance(dest, list):
-            dest = [dest] * len(zoneID)
-        if not isinstance(num, list):
-            num = [num] * len(zoneID)
-
-        for zoneID, dest, num in zip(zoneID, dest, num):
-            msg["DATA"].append({"zoneID": zoneID, "dest": dest, "num": num})
-        res = self.send_receive_msg(msg, ignore_heartbeats=True)
-        assert res["TYPE"] == "CTRL_addTaxiRequests", res["TYPE"]
-        assert res["CODE"] == "OK", res["CODE"]
-        return res
-    
-    def add_taxi_requests_between_roads(self, zoneID, orig, dest, num):
-        msg = {
-                "TYPE": "CTRL_addTaxiReqBwRoads",
-                "DATA": []
-                }
-        if not isinstance(orig, list):
-            orig = [orig]
-        if not isinstance(zoneID, list):
-            zoneID = [zoneID] * len(orig)
-        if not isinstance(dest, list):
-            dest = [dest] * len(zoneID)
-        if not isinstance(num, list):
-            num = [num] * len(zoneID)
-
-        for zoneID, orig, dest, num in zip(zoneID, orig, dest, num):
-            msg["DATA"].append({"zoneID": zoneID, "orig": orig, "dest": dest, "num": num})
-        res = self.send_receive_msg(msg, ignore_heartbeats=True)
-        assert res["TYPE"] == "CTRL_addTaxiReqBwRoads", res["TYPE"]
-        assert res["CODE"] == "OK", res["CODE"]
-        return res
-    
-
-    # assign bus
-    def assign_request_to_bus(self, vehID, orig, dest, num):
-        msg = {
-                "TYPE": "CTRL_assignRequestToBus",
-                "DATA": []
-                }
-        if not isinstance(vehID, list):
-            vehID = [vehID]
-        if not isinstance(orig, list):
-            orig = [orig] * len(vehID)
-        if not isinstance(dest, list):
-            dest = [dest] * len(vehID)
-        if not isinstance(num, list):
-            num = [num] * len(vehID)
-
-        for vehID, orig, dest, num in zip(vehID, orig, dest, num):
-            msg["DATA"].append({"vehID": vehID, "orig": orig, "dest": dest, "num": num})
-        res = self.send_receive_msg(msg, ignore_heartbeats=True)
-        assert res["TYPE"] == "CTRL_assignRequestToBus", res["TYPE"]
-        assert res["CODE"] == "OK", res["CODE"]
-        return res
-    
-    def add_bus_requests(self, zoneID, dest, num):
-        msg = {
-                "TYPE": "CTRL_addBusRequests",
-                "DATA": []
-                }
-        if not isinstance(zoneID, list):
-            zoneID = [zoneID]
-        if not isinstance(dest, list):
-            dest = [dest] * len(zoneID)
-        if not isinstance(num, list):
-            num = [num] * len(zoneID)
-
-        for zoneID, dest, num in zip(zoneID, dest, num):
-            msg["DATA"].append({"zoneID": zoneID, "dest": dest, "num": num})
-        res = self.send_receive_msg(msg, ignore_heartbeats=True)
-        assert res["TYPE"] == "CTRL_addBusRequests", res["TYPE"]
-        assert res["CODE"] == "OK", res["CODE"]
-        return res
-    
-    
-    # reset the simulation with a property file
-    def reset(self, prop_file):
-        msg = {"TYPE": "CTRL_reset", "propertyFile": prop_file}
-        res = self.send_receive_msg(msg, ignore_heartbeats=True, max_attempts=-1)
-
-        assert res["TYPE"] == "CTRL_reset", res["TYPE"]
-        assert res["CODE"] == "OK", res["CODE"]
-
-        self.current_tick = -1
-        self.tick()
-        assert self.current_tick == 0
-
-        # if viz is running, stop and restart it
-        if self.viz_server is not None:
-            self.stop_viz()
-
-            time.sleep(1) # wait for five secs if start viz
-
-            self.start_viz()
-    
-    # reset the simulation with a map name
-    def reset_map(self, map_name):
-        # find the property file for the map
-        if map_name == "CARLA":
-            # copy CARLA data in the sim folder
-            # source_path = "data/CARLA"
-            # specify the property file
-            prop_file = "Data.properties.CARLA"
-        elif map_name == "NYC":
-            # copy NYC data in the sim folder
-            # source_path = "data/NYC"
-            # specify the property file
-            prop_file = "Data.properties.NYC"
-        elif map_name == "UA":
-            # copy UA data in the sim folder
-            # source_path = "data/UA"
-            # specify the property file
-            prop_file = "Data.properties.UA"
-
-        # docker_cp_command = f"docker cp {source_path} {self.docker_id}:/home/test/data/"
-        # subprocess.run(docker_cp_command, shell=True, check=True)
-        
-        # reset the simulation with the property file
-        self.reset(prop_file)
-
-    # terminate the simulation
-    def terminate(self):
-        msg = {"TYPE": "CTRL_end"}
-        res = self.send_receive_msg(msg, ignore_heartbeats=True)
-        assert res["TYPE"] == "CTRL_end", res["TYPE"]
-        assert res["CODE"] == "OK", res["CODE"]
-        self.close()
-    
-    # close the client but keep the simulator running
     def close(self):
-        if self.ws is not None:
-            self.ws.close()
-            self.ws = None
-            self.state = "closed"
+        self._socket.close()
 
-        if self.viz_server is not None:
-            self.stop_viz()
+    def reset(self):
+        """Return to tick 0, removing all vehicles."""
+        self.current_tick = self._request("reset")["tick"]
 
+    def tick(self, step_num=1):
+        """Advance the simulation, returning once all the ticks have finished."""
+        target = self._request("step", tick=self.current_tick, tickCount=step_num)[
+            "targetTick"
+        ]
+        deadline = time.monotonic() + self.timeout
+        while self.current_tick != target:
+            message = self._receive(self._POLL_INTERVAL)
+            if message is None:
+                # METS-R stops announcing steps to us if another client tries to connect,
+                # although the simulation still advances.
+                tick = self._request("tick")["tick"]
+            elif self._is_announcement(message):
+                tick = message["tick"]
+            else:
+                continue
+            if self.current_tick < tick <= target:
+                self.current_tick = tick
+                deadline = time.monotonic() + self.timeout
+            elif time.monotonic() > deadline:
+                self.close()
+                raise METSRError(
+                    f"METS-R stopped at tick {self.current_tick} (expected {target})"
+                )
 
-    # open visualization server
-    def start_viz(self):
-        # obtain the latest directory in the sim_folder/trajectory_output
-        # get the latest directory
-        list_of_files = [os.path.join(self.sim_folder + "/trajectory_output", f) for f in os.listdir(self.sim_folder + "/trajectory_output")]
-        # sort the list of files by creation time
-        latest_directory = max(list_of_files, key=os.path.getmtime)
-        # open the visualization server
-        self.viz_event, self.viz_server = run_visualization_server(latest_directory)
+    def query_road(self, id=None):
+        """Get the records of the given roads and connectors, in order.
 
-    def stop_viz(self):
-        if self.viz_server is not None:
-            stop_visualization_server(self.viz_event, self.viz_server)
-        self.viz_event = None
-        self.viz_server = None
-    
-    def _logMessage(self, direction, msg):
-        self._messagesLog.append(
-            (datetime.datetime.now().strftime("%Y-%m-%d %H:%M:%S"), direction, tuple(msg.items()))
+        Connectors are METS-R's name for the ways through an intersection from one road to
+        another. Without any IDs, returns a record with all ``roadIds`` and ``connectorIds``.
+        """
+        if id is None:
+            return self._request("road")
+        return self._request("road", data=id)["data"]
+
+    def query_centerline(self, id, lane_index):
+        """Get the records of the centerlines of the given roads and connectors, in order.
+
+        For roads, ``centerline`` is that of the given lane, and is empty if there is no such
+        lane. For connectors, ``centerlines`` has those of all their paths.
+        """
+        query = [
+            dict(segmentId=segment, laneIndex=lane_index, transformCoordinates=True)
+            for segment in id
+        ]
+        return self._request("centerLine", data=query)["data"]
+
+    def query_route_between_roads(self, orig_road, dest_road):
+        """Get the IDs of the roads and connectors on the shortest route between two roads.
+
+        Returns `None` if there is no route.
+        """
+        query = dict(
+            originRoadId=orig_road,
+            destinationRoadId=dest_road,
+            accessCategory="private_ev",  # The kind of vehicle that METS-R creates for trips
+        )
+        (record,) = self._request("routesBwRoads", data=[query])["data"]
+        return record.get("segmentIds")
+
+    def generate_trip(self, vehID, origin, destination, length):
+        """Create a private vehicle travelling between two zones.
+
+        METS-R picks the roads within the zones; it also picks the zone if the ID is not
+        positive. It may pick a road which vehicles cannot depart from, without reporting an
+        error: see `VehicleState.stranded`.
+        """
+        self._control(
+            "generateTrip",
+            f"create a trip from zone {origin} to zone {destination}",
+            vehicleId=vehID,
+            originZoneId=origin,
+            destinationZoneId=destination,
+            vehicleLength=length,
         )
 
-    # override __str__ for logging 
-    def __str__(self):
-        s = f"-----------\n" \
-            f"Client INFO\n" \
-            f"-----------\n" \
-            f"output folder :\t {self.sim_folder}\n" \
-            f"address :\t {self.uri}\n" \
-            f"state :\t {self.state}\n" 
-        return s
+    def generate_trip_between_roads(self, vehID, origin, destination, length):
+        """Create a private vehicle travelling between two roads."""
+        self._control(
+            "generateTripsByRoad",
+            f"create a trip from road {origin} to road {destination}",
+            vehicleId=vehID,
+            originRoadId=origin,
+            destinationRoadId=destination,
+            vehicleLength=length,
+        )
+
+    def teleport_digital_twin_vehicle(
+        self,
+        vehID,
+        segment_id,
+        distance_to_segment_end,
+        lane_index=None,
+        connector_path_id=None,
+    ):
+        """Move the front of a private vehicle to a point on a road or connector.
+
+        The lane index is required for roads, and the path ID for connectors. METS-R doesn't
+        check whether there is already a vehicle at that point.
+        """
+        self._control(
+            "teleportDigitalTwinVeh",
+            f"place a vehicle on {segment_id}",
+            vehicleId=vehID,
+            isPrivate=True,
+            positionType="segment",
+            segmentId=segment_id,
+            distanceToSegmentEnd=distance_to_segment_end,
+            laneIndex=lane_index,
+            connectorPathId=connector_path_id,
+        )
+
+    def update_vehicle_route(self, vehID, route):
+        """Set the roads a private vehicle will follow, starting with its current one."""
+        self._control(
+            "updateVehicleRoute",
+            f"set the route of a vehicle to {route}",
+            vehicleId=vehID,
+            isPrivate=True,
+            routeRoadIds=route,
+        )
+
+    def query_vehicle(self, id):
+        """Get the `VehicleState` of each of the given private vehicles, in order."""
+        if not id:
+            return []
+        query = [
+            dict(vehicleId=vehicle, isPrivate=True, transformCoordinates=True)
+            for vehicle in id
+        ]
+        records = self._request("vehicle", data=query)["data"]
+        # Only the records of missing vehicles have a status.
+        missing = [r["vehicleId"] for r in records if r.get("status", "ok") != "ok"]
+        if missing:
+            raise METSRError(f"METS-R has no private vehicles with IDs {missing}")
+        states = {record["vehicleId"]: self._parse_vehicle(record) for record in records}
+        return [states[vehicle] for vehicle in id]
+
+    @staticmethod
+    def _parse_vehicle(record):
+        return VehicleState(
+            id=record["vehicleId"],
+            position=(record["x"], record["y"], record["z"]),
+            bearing=record["bearing"],
+            speed=record["speed"],
+            on_road=record["onRoad"] or record["onConnector"],
+            queued_road=record.get("queuedRoadId"),
+            has_trip=record["state"] != _NO_TRIP,
+        )
+
+    @staticmethod
+    def _connect(uri, timeout):
+        deadline = time.monotonic() + timeout
+        while True:
+            try:
+                # Pongs can be late when METS-R is busy; we have our own timeouts instead.
+                return connect(uri, max_size=None, ping_timeout=None)
+            except (OSError, EOFError, InvalidHandshake) as e:
+                if time.monotonic() > deadline:
+                    raise METSRError(f"could not connect to METS-R at {uri}: {e}") from e
+                time.sleep(0.5)
+
+    @staticmethod
+    def _is_announcement(message):
+        """Whether a message announces a finished step, instead of replying to a request."""
+        return (
+            message["messageType"] == "step"
+            and message["status"] == "ok"
+            and "targetTick" not in message
+        )
+
+    def _control(self, message_type, description, **record):
+        """Send a request with a single record, raising an error if it fails."""
+        (result,) = self._request(message_type, data=[record])["data"]
+        if result["status"] != "ok":
+            reason = result.get("message", "no reason given; see the METS-R log")
+            raise METSRError(f"METS-R could not {description}: {reason}")
+
+    def _request(self, message_type, **fields):
+        """Send a request and return its reply, which may have failures in its records."""
+        request = json.dumps({"messageType": message_type, **fields})
+        if self.verbose:
+            print(f"METS-R < {request}")
+        try:
+            self._socket.send(request)
+        except ConnectionClosed as e:
+            raise self._closed_error(e) from e
+
+        deadline = time.monotonic() + self.timeout
+        while True:
+            reply = self._receive(max(0, deadline - time.monotonic()))
+            if reply is None:
+                # Close, so that a late reply can't be mistaken for that of a later request.
+                self.close()
+                raise METSRError(f"METS-R did not reply to '{message_type}'")
+            if self._is_announcement(reply):
+                continue
+            if reply["messageType"] in (message_type, "error"):
+                break
+        if reply["status"] == "error" and "data" not in reply:
+            reason = reply.get("message", "no reason given; see the METS-R log")
+            raise METSRError(f"METS-R rejected '{message_type}': {reason}")
+        return reply
+
+    def _receive(self, timeout):
+        """Get the next message, or `None` if there isn't one in time."""
+        try:
+            text = self._socket.recv(timeout=timeout)
+        except TimeoutError:
+            return None
+        except ConnectionClosed as e:
+            raise self._closed_error(e) from e
+        if self.verbose:
+            print(f"METS-R > {text}")
+        return json.loads(text)
+
+    @staticmethod
+    def _closed_error(error):
+        reason = error.rcvd.reason if error.rcvd else ""
+        return METSRError(f"METS-R connection closed: {reason or error}")

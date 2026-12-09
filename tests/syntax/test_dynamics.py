@@ -162,6 +162,32 @@ def test_behavior_list_actions():
     assert tuple(actions) == ((1, 4, 9), (5,))
 
 
+def test_behavior_take_none():
+    scenario = compileScenic(
+        """
+        behavior Foo():
+            take None
+            take 7
+        ego = new Object with behavior Foo
+        """
+    )
+    actions = sampleEgoActions(scenario, maxSteps=2)
+    assert tuple(actions) == (None, 7)
+
+
+def test_behavior_take_empty_tuple():
+    scenario = compileScenic(
+        """
+        behavior Foo():
+            take ()
+            take 7
+        ego = new Object with behavior Foo
+        """
+    )
+    actions = sampleEgoActions(scenario, maxSteps=2)
+    assert tuple(actions) == (None, 7)
+
+
 # Various errors
 
 
@@ -221,7 +247,7 @@ def test_behavior_create_object():
 
 def test_behavior_define_param():
     with pytest.raises(ScenicSyntaxError):
-        scenario = compileScenic(
+        compileScenic(
             """
             behavior Bar():
                 param foo = 3
@@ -229,7 +255,6 @@ def test_behavior_define_param():
             ego = new Object with behavior Bar
             """
         )
-        sampleResultOnce(scenario)
 
 
 def test_behavior_illegal_yield():
@@ -471,6 +496,21 @@ def test_behavior_lazy_nested():
     assert tuple(actions) == (pytest.approx((1.5, -0.25)), pytest.approx((-0.5, -0.25)))
 
 
+def test_obj_equals_self_inside_behavior():
+    scenario = compileScenic(
+        """
+        behavior Foo():
+            for obj in simulation().objects:
+                take (obj == self, obj is self)
+
+        ego = new Object with behavior Foo
+        other = new Object at 10@10
+        """
+    )
+    actions = sampleEgoActions(scenario, maxSteps=2, singleAction=False)
+    assert tuple(actions) == ((True, True), (False, False))
+
+
 # Termination
 
 
@@ -668,6 +708,56 @@ def test_subbehavior_misplaced_modifier():
         )
 
 
+def test_subbehavior_wait_for_steps():
+    scenario = compileScenic(
+        """
+        behavior Foo():
+            wait for 3 steps
+            take 2
+        ego = new Object with behavior Foo
+        """
+    )
+    actions = sampleEgoActions(scenario, maxSteps=4)
+    assert tuple(actions) == (None, None, None, 2)
+
+
+def test_subbehavior_wait_for_time():
+    scenario = compileScenic(
+        """
+        behavior Foo():
+            wait for 3 seconds
+            take 2
+        ego = new Object with behavior Foo
+        """
+    )
+    actions = sampleEgoActions(scenario, maxSteps=7, timestep=0.5)
+    assert tuple(actions) == (None, None, None, None, None, None, 2)
+
+
+def test_subbehavior_wait_until():
+    scenario = compileScenic(
+        """
+        behavior Foo():
+            wait until simulation().currentTime == 2
+            take 2
+        ego = new Object with behavior Foo
+        """
+    )
+    actions = sampleEgoActions(scenario, maxSteps=4)
+    assert tuple(actions) == (None, None, 2, None)
+
+
+def test_subbehavior_wait_incompatible_modifiers():
+    with pytest.raises(ScenicSyntaxError):
+        compileScenic(
+            """
+            behavior Foo():
+                wait for 5 steps until False
+            ego = new Object with behavior Foo
+            """
+        )
+
+
 def test_behavior_invoke_mistyped():
     scenario = compileScenic(
         """
@@ -691,6 +781,22 @@ def test_behavior_invoke_multiple():
             ego = new Object with behavior Bar
             """
         )
+
+
+def test_behavior_tuple_invalid():
+    scenario = compileScenic(
+        """
+        behavior Foo():
+            take 1
+        behavior Bar():
+            take 2
+        behavior Baz():
+            do (Foo(), Bar())
+        ego = new Object with behavior Baz
+        """
+    )
+    with pytest.raises(TypeError):
+        sampleEgoActions(scenario, maxSteps=1)
 
 
 def test_behavior_calls():
@@ -981,6 +1087,42 @@ def test_invariant_rejection_shuffle():
         result = sampleResultFromScene(scene, maxSteps=1)
         assert result is not None
         assert result.records["test_val"] == (1, 0)
+
+
+def test_precondition_multiline():
+    scenario = compileScenic(
+        """
+        behavior Foo():
+            precondition: (
+                self.position.x > 0
+                and self.position.y == 0
+            )
+            take self.position.x
+        ego = new Object at Range(-1, 1) @ 0, with behavior Foo
+        """
+    )
+    for i in range(30):
+        actions = sampleEgoActions(scenario, maxSteps=1, maxIterations=1, maxScenes=50)
+        assert actions[0] > 0
+
+
+def test_invariant_multiline():
+    scenario = compileScenic(
+        """
+        behavior Foo():
+            invariant: (
+                self.position.x > 0
+                and self.position.y == 0
+            )
+            while True:
+                take self.position.x
+                self.position -= Range(0, 2) @ 0
+        ego = new Object at 1 @ 0, with behavior Foo
+        """
+    )
+    for i in range(30):
+        actions = sampleEgoActions(scenario, maxSteps=3, maxIterations=50)
+        assert actions[1] > 0
 
 
 # Random selection of sub-behaviors
@@ -1727,6 +1869,27 @@ def test_interrupt_except_else():
     assert tuple(actions) == (1, 2, 3, 1, 1, 5, None)
 
 
+def test_interrupt_invariant_after_actions():
+    scenario = compileScenic(
+        """
+        behavior Foo():
+            invariant: ego.bar == 0
+            try:
+                for i in range(3):
+                    take 1
+            interrupt when simulation().currentTime == 1:
+                take 2
+                ego.bar = 1
+            except InvariantViolation:
+                ego.bar = 0
+                take 4
+        ego = new Object with bar 0, with behavior Foo
+        """
+    )
+    actions = sampleEgoActions(scenario, maxSteps=4)
+    assert tuple(actions) == (1, 2, 4, None)
+
+
 # Nesting
 
 
@@ -2086,6 +2249,16 @@ def test_record():
         (3, (6, 0, 0)),
     )
 
+def test_record_keys():
+    scenario = compileScenic(
+        """
+        i = 0
+        record 42 as f"record_{i}"
+        """
+    )
+    result = sampleResult(scenario, maxSteps=1)
+    assert "record_0" in result.records
+    
 
 ## lastActions Property
 def test_lastActions():
