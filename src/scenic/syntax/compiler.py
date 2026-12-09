@@ -1434,7 +1434,7 @@ class ScenicToPythonTransformer(Transformer):
                     ast.Constant(requirementId),  # requirement ID
                     newBody,  # body
                     ast.Constant(lineno),  # line number
-                    name if isinstance(name, ast.AST) else ast.constant(name),  # requirement name
+                    name if isinstance(name, ast.AST) else ast.Constant(name),  # requirement name
                 ],
                 keywords=keywords,
             )
