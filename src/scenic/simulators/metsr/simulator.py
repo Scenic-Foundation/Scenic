@@ -1,25 +1,52 @@
 """Simulator interface for METS-R Sim."""
 
 import math
+import random
 
-from scenic.core.simulators import Simulation, Simulator
+from scenic.core.simulators import Simulation, SimulationCreationError, Simulator
 from scenic.core.vectors import Orientation, Vector
-from scenic.simulators.metsr.client import METSRClient
+from scenic.domains.driving.roads import LinearElement, NetworkElement
+from scenic.simulators.metsr.client import METSRClient, METSRError
+from scenic.simulators.metsr.utils import (
+    LaneMap,
+    frontOffset,
+    metsrToScenic,
+    scenicHeading,
+    scenicToMETSR,
+)
 
 
 class METSRSimulator(Simulator):
-    def __init__(self, host, port, map_name, timestep, sim_timestep, verbose=False):
+    """Connection to a METS-R server, which must already be running.
+
+    The map and the length of a tick are set when starting the server. The latter must
+    also be given here, as **sim_timestep**. The SUMO network of the map, **xml_map**, is only
+    needed if objects have roads as their destinations.
+    """
+
+    def __init__(self, host, port, timestep, sim_timestep, xml_map=None, verbose=False):
         super().__init__()
-        self.client = METSRClient(host=host, port=port, verbose=verbose)
-
-        self.map_name = map_name
+        self.ticks_per_step = round(timestep / sim_timestep)
+        if self.ticks_per_step < 1 or not math.isclose(
+            self.ticks_per_step * sim_timestep, timestep
+        ):
+            raise ValueError(
+                f"timestep ({timestep}) must be a multiple of simTimestep ({sim_timestep})"
+            )
         self.timestep = timestep
-        self.sim_timestep = sim_timestep
+        self.client = METSRClient(host, port, verbose=verbose)
+        self.lane_map = LaneMap(self.client, xml_map)
 
-    def createSimulation(self, scene, timestep, **kwargs):
-        assert timestep is None or timestep == self.timestep
+    def createSimulation(self, scene, *, timestep, **kwargs):
+        if timestep is not None and timestep != self.timestep:
+            raise ValueError("the METS-R timestep must be set with 'param timestep'")
         return METSRSimulation(
-            scene, self.client, self.map_name, self.timestep, self.sim_timestep, **kwargs
+            scene,
+            self.client,
+            self.lane_map,
+            self.ticks_per_step,
+            timestep=self.timestep,
+            **kwargs,
         )
 
     def destroy(self):
@@ -28,98 +55,153 @@ class METSRSimulator(Simulator):
 
 
 class METSRSimulation(Simulation):
-    def __init__(self, scene, client, map_name, timestep, sim_timestep, **kwargs):
+    # How many times to try creating a vehicle if METS-R picks unusable origin roads.
+    MAX_TRIP_ATTEMPTS = 20
+
+    def __init__(self, scene, client, lane_map, ticks_per_step, **kwargs):
         self.client = client
-        self.map_name = map_name
-
-        self.timestep = timestep
-        self.sim_timestep = sim_timestep
-        self.sim_ticks_per = int(timestep / sim_timestep)
-        assert self.sim_ticks_per == timestep / sim_timestep
-
-        self.next_pv_id = 0
-        self.pv_id_map = {}
-        self.frozen_vehicles = set()
-
-        self._client_calls = []
-
-        self.count = 0
-
-        super().__init__(scene, timestep=timestep, **kwargs)
+        self.lane_map = lane_map
+        self.ticks_per_step = ticks_per_step
+        self.next_vehicle_id = 0
+        self.vehicle_ids = {}  # METS-R ID of each object
+        self.front_offsets = {}  # frontOffset of each object
+        self.vehicle_states = {}  # latest state of each object which hasn't arrived
+        self.arrived = set()
+        super().__init__(scene, **kwargs)
 
     def setup(self):
-        # Reset map
         self.client.reset()
-
         super().setup()  # Calls createObjectInSimulator for each object
 
     def createObjectInSimulator(self, obj):
-        assert obj.origin
-        assert obj.destination
+        self.front_offsets[obj] = frontOffset(obj)
+        try:
+            if obj.origin is None:
+                vehicle_id = self.createAtPosition(obj)
+            else:
+                vehicle_id = self.createInZone(obj)
+        except (METSRError, ValueError) as e:
+            raise SimulationCreationError(f"could not create {obj}: {e}") from e
+        self.vehicle_ids[obj] = vehicle_id
 
-        call_kwargs = {
-            "vehID": self.getPrivateVehId(obj),
-            "origin": obj.origin,
-            "destination": obj.destination,
-        }
+    def createAtPosition(self, obj):
+        lane = self.lane_map.laneAt(obj.position, obj.heading)
+        if lane is None:
+            raise METSRError(f"METS-R's map has no lane near {obj.position}")
+        heading = self.lane_map.headingAt(lane, obj.position)
+        front = scenicToMETSR(obj.position, heading, self.front_offsets[obj])
+        locations = self.lane_map.locate(front, lane)
+        if not locations:
+            raise METSRError(
+                f"the front of the car is past the end of road {lane.segment}"
+            )
 
-        self.client.generate_trip(**call_kwargs)
+        # Make sure there is a route from this position before creating the vehicle.
+        lane, remaining, route = self.findRoute(locations, obj.destination)
+
+        vehicle_id = self.newVehicleID()
+        self.client.generate_trip_between_roads(
+            vehicle_id, lane.source_road, route[-1], obj.length
+        )
+        # METS-R always starts trips at the beginning of a road, so move the vehicle along it.
+        self.client.teleport_digital_twin_vehicle(
+            vehicle_id,
+            lane.segment,
+            distance_to_segment_end=remaining,
+            **{"connector_path_id" if lane.in_intersection else "lane_index": lane.index},
+        )
+        if not lane.in_intersection:
+            # In an intersection, METS-R has already routed the vehicle via the target road,
+            # and doesn't allow changing its route.
+            self.client.update_vehicle_route(vehicle_id, route)
+        return vehicle_id
+
+    def findRoute(self, locations, destination):
+        """Find a route to a destination from one of several locations in METS-R.
+
+        Returns:
+            The lane and remaining distance of the location, and the METS-R roads to follow.
+        """
+        if isinstance(destination, LinearElement):
+            road = self.lane_map.roadOf(destination)
+            if road is None:
+                raise METSRError(f"METS-R's map does not have {destination}")
+            candidates = [road]
+        elif destination == -1:
+            candidates = random.sample(self.lane_map.roads, len(self.lane_map.roads))
+        else:
+            raise METSRError(
+                "a car starting at a position must have a road or -1 as its destination"
+            )
+        for road in candidates:
+            routes = []
+            for lane, remaining in locations:
+                if destination == -1 and road == lane.target_road:
+                    continue  # The car would already be there
+                segments = self.client.query_route_between_roads(lane.target_road, road)
+                if segments:
+                    roads = [s for s in segments if s in self.lane_map.roads]
+                    routes.append((lane, remaining, roads))
+            if routes:
+                return min(routes, key=lambda route: len(route[2]))
+        start = locations[0][0].source_road
+        raise METSRError(f"METS-R has no route from road {start} to {destination}")
+
+    def createInZone(self, obj):
+        if obj.position != Vector(0, 0, 0):
+            raise METSRError("a car cannot have both an origin zone and a position")
+        if isinstance(obj.destination, NetworkElement):
+            raise METSRError(
+                "a car starting in a zone must also have a zone as destination"
+            )
+        for _ in range(self.MAX_TRIP_ATTEMPTS):
+            vehicle_id = self.newVehicleID()
+            self.client.generate_trip(vehicle_id, obj.origin, obj.destination, obj.length)
+            (state,) = self.client.query_vehicle([vehicle_id])
+            if not state.stranded:
+                return vehicle_id
+            # The vehicle will never move, and METS-R won't give it another trip: abandon
+            # it and try again with a new one.
+        raise METSRError(f"METS-R found no road to depart from in zone {obj.origin}")
+
+    def newVehicleID(self):
+        vehicle_id = self.next_vehicle_id
+        self.next_vehicle_id += 1
+        return vehicle_id
 
     def step(self):
-        self.count += 1
-        if self.count % 100 == 0:
-            print(".", end="", flush=True)
-        for _ in range(self.sim_ticks_per):
-            self.client.tick()
+        self.client.tick(self.ticks_per_step)
 
     def updateObjects(self):
-        obj_veh_ids = [self.getPrivateVehId(obj) for obj in self.objects]
-        raw_veh_data = self.client.query_vehicle(obj_veh_ids, True, True)
-        self.obj_data_cache = {obj: raw_veh_data['DATA'][i] for i, obj in enumerate(self.objects)}
+        active = [obj for obj in self.objects if obj not in self.arrived]
+        states = self.client.query_vehicle([self.vehicle_ids[obj] for obj in active])
+        self.vehicle_states = dict(zip(active, states))
         super().updateObjects()
-        self.obj_data_cache = None
 
     def getProperties(self, obj, properties):
-        if obj in self.frozen_vehicles:
-            return None
+        state = self.vehicle_states.get(obj)
+        if state is None:
+            return None  # Arrived earlier, so nothing has changed
 
-        raw_data = self.obj_data_cache[obj]
+        speed = state.speed
+        if state.arrived:
+            # METS-R keeps reporting the speed at which the vehicle arrived.
+            speed = 0
+            self.arrived.add(obj)
 
-        if "road" not in raw_data and raw_data["state"] <= 0:
-            self.frozen_vehicles.add(obj)
-
-        position = Vector(raw_data["x"], raw_data["y"], 0)
-        speed = raw_data["speed"]
-        bearing = math.radians(raw_data["bearing"])
-        globalOrientation = Orientation.fromEuler(bearing, 0, 0)
-        yaw, pitch, roll = obj.parentOrientation.localAnglesFor(globalOrientation)
-        velocity = Vector(0, speed, 0).rotatedBy(yaw)
-        angularSpeed = 0
-        angularVelocity = Vector(0, 0, 0)
-
-        values = dict(
+        heading = scenicHeading(state.bearing)
+        position = metsrToScenic(
+            Vector(*state.position), heading, self.front_offsets[obj]
+        )
+        orientation = Orientation.fromEuler(heading, 0, 0)
+        yaw, pitch, roll = obj.parentOrientation.localAnglesFor(orientation)
+        return dict(
             position=position,
-            velocity=velocity,
+            velocity=Vector(0, speed, 0).rotatedBy(heading),
             speed=speed,
-            angularSpeed=angularSpeed,
-            angularVelocity=angularVelocity,
+            angularSpeed=0,
+            angularVelocity=Vector(0, 0, 0),
             yaw=yaw,
             pitch=pitch,
             roll=roll,
         )
-        return values
-
-    def destroy(self):
-        if self.client.verbose:
-            print("Client Messages Log:")
-            print("[")
-            for call in self.client._messagesLog:
-                print(f"    {call},")
-            print("]")
-
-    def getPrivateVehId(self, obj):
-        if obj not in self.pv_id_map:
-            self.pv_id_map[obj] = self.next_pv_id
-            self.next_pv_id += 1
-
-        return self.pv_id_map[obj]
