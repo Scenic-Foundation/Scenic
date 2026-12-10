@@ -114,6 +114,8 @@ autodoc_mock_imports = [
     "isaaclab",
     "lgsvl",
     "metadrive",
+    "mujoco",
+    "robosuite",
     # Modules to skip in autosummary
     "scenic.simulators.isaac.empty_env_cfg",
     "scenic.simulators.isaac.remote.__main__",

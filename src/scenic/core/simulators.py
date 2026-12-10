@@ -342,6 +342,7 @@ class Simulation(abc.ABC):
         self.result = None
         self.scene = scene
         self.objects = []
+        self.agents = []  # set here too, as cleanup reads it if setup fails
         self.trajectory = []
         self.records = defaultdict(list)
         self.currentTime = 0
