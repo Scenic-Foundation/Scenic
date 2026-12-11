@@ -9,7 +9,8 @@ except ModuleNotFoundError:
     pytest.skip("websockets package not installed", allow_module_level=True)
 
 from scenic.core.simulators import SimulationCreationError
-from scenic.simulators.metsr.client import METSRClient, METSRError
+from scenic.core.vectors import Vector
+from scenic.simulators.metsr.client import CoSimPose, METSRClient, METSRError
 from tests.utils import compileScenic, pickle_test, sampleScene, tryPickling
 
 
@@ -202,3 +203,104 @@ def test_changed_timestep(simulate):
 def test_invalid_timestep():
     with pytest.raises(ValueError, match="multiple of simTimestep"):
         METSRSimulator(host="localhost", port=1, timestep=0.25, sim_timestep=0.1)
+
+
+# The tests below use the client directly to check the requests which co-simulation needs.
+# They need the same METS-R server as those above.
+
+
+@pytest.fixture
+def client(simulator):
+    simulator.client.reset()  # No vehicles, and METS-R controls every road
+    yield simulator.client  # The simulator's own client, since METS-R accepts only one
+    simulator.client.reset()  # Leave no co-simulated roads or vehicles for later tests
+
+
+def laneAt(simulator, x, y):
+    """Get the METS-R lane at a point, for a vehicle heading North."""
+    return simulator.lane_map.laneAt(Vector(x, y, 0), 0)  # Heading 0 is North
+
+
+def test_cosim_roads(client, simulator):
+    road = laneAt(simulator, 155.06, -43.91).segment  # Empty, as nothing was created
+    assert client.set_cosim_road([road]) == []  # Handed over at once
+    assert client.release_cosim_road([road]) == []  # Taken back at once
+    with pytest.raises(METSRError, match="could not hand over road no_such_road"):
+        client.set_cosim_road(["no_such_road"])  # Not retryable, so an error
+
+
+def route(simulator):
+    """Get the lanes of a route North through a junction: road, path, next road."""
+    road = laneAt(simulator, 155.06, -43.91)  # Lane heading North, before the junction
+    end = laneAt(simulator, 155, 40).segment  # Road heading North, after the junction
+    lanes = simulator.lane_map.lanesAfter(road)  # Paths through the junction from it
+    (path,) = [lane for lane in lanes if lane.target_road == end]  # The straight one
+    (after,) = simulator.lane_map.lanesAfter(path)  # Lane which the path leads onto
+    return road, path, after
+
+
+def poseOn(simulator, lane, fraction, segment=None):
+    """Get a `CoSimPose` for vehicle 0, part of the way along a lane, heading along."""
+    point = lane.centerline.interpolate(fraction, normalized=True)  # Front of vehicle
+    heading = simulator.lane_map.headingAt(lane, point)  # Scenic heading of the lane
+    return CoSimPose(0, (point.x, point.y, 0), -math.degrees(heading), 5, segment)
+
+
+def startOn(client, simulator, lane, destination):
+    """Hand over a lane's road, then create vehicle 0 halfway along the lane."""
+    assert client.set_cosim_road([lane.segment]) == []  # Vehicles start in co-simulation
+    pose = poseOn(simulator, lane, 0.5)  # Where the vehicle starts
+    client.initialize_cosim_vehicle(0, pose.position, pose.bearing, 5, destination, 4.5)
+
+
+def test_cosim_vehicle_created(client, simulator):
+    road, path, after = route(simulator)  # Lanes of the route the vehicle will take
+    startOn(client, simulator, road, after.segment)  # Travelling to the road after
+    (state,) = client.query_vehicle([0])  # METS-R's record of the new vehicle
+    assert state.cosim_controlled and state.segment == road.segment  # On the road given
+    assert state.destination == after.segment  # Travelling where we asked
+
+
+def test_cosim_vehicle_moved(client, simulator):
+    road, path, after = route(simulator)  # Lanes of the route the vehicle will take
+    startOn(client, simulator, road, after.segment)  # Halfway along the road
+    pose = poseOn(simulator, road, 0.75)  # Further along the same road, with no segment
+    assert client.teleport_cosim_vehicle([pose]) == [False]  # Moved, still co-simulated
+    (state,) = client.query_vehicle([0])  # METS-R's updated record
+    assert state.cosim_controlled and state.segment == road.segment  # Segment unchanged
+    assert state.position == pytest.approx(pose.position)  # Where we put it
+
+
+def test_cosim_vehicle_handback(client, simulator):
+    road, path, after = route(simulator)  # Lanes of the route the vehicle will take
+    startOn(client, simulator, road, after.segment)  # Halfway along the road
+    pose = poseOn(simulator, path, 0.5, path.segment)  # In the junction
+    assert client.teleport_cosim_vehicle([pose]) == [False]  # As co-simulated as the road
+    (state,) = client.query_vehicle([0])  # METS-R's record in the junction
+    assert state.cosim_controlled and state.segment == path.segment  # Path given to us
+
+    pose = poseOn(simulator, after, 0.5, after.segment)  # On a road which METS-R controls
+    assert client.teleport_cosim_vehicle([pose]) == [True]  # So METS-R takes it back
+    (state,) = client.query_vehicle([0])  # METS-R's record after the handback
+    assert not state.cosim_controlled and state.segment == after.segment  # Native
+
+
+def test_native_vehicle(client, simulator):
+    road, path, after = route(simulator)  # Lanes of the route the vehicle will take
+    startOn(client, simulator, road, after.segment)  # Halfway along the road
+    pose = poseOn(simulator, after, 0.5, after.segment)  # On a road which METS-R controls
+    assert client.teleport_cosim_vehicle([pose]) == [True]  # Handed back to METS-R
+    client.control_vehicle(0, 1)  # METS-R accepts accelerations for vehicles it drives
+    pose = poseOn(simulator, after, 0.75)  # No segment, so not a handback
+    with pytest.raises(METSRError, match="could not update vehicles"):
+        client.teleport_cosim_vehicle([pose])  # METS-R drives it, so the pose is rejected
+
+
+def test_reach_dest(client, simulator):
+    start = laneAt(simulator, 155.06, -43.91).segment  # Road with a lane heading North
+    assert client.set_cosim_road([start]) == []  # Where the vehicle will arrive
+    client.initialize_cosim_vehicle(0, (155.06, -43.91, 0), 0, 0, start, 4.5)  # Stopped
+    client.reach_dest([0])  # Arrived, which METS-R cannot see on a co-simulated road
+    with pytest.raises(METSRError, match="could not end the trips of vehicles"):
+        client.reach_dest([1])  # No vehicle has this ID
+    assert client.teleport_cosim_vehicle([]) == []  # Nothing is sent without poses

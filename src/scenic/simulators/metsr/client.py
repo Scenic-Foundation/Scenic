@@ -33,6 +33,9 @@ class VehicleState:
     on_road: bool  #: Whether the vehicle is in traffic, on a road or a connector.
     queued_road: Optional[str]  #: Road the vehicle is waiting to enter, if any.
     has_trip: bool  #: False once the vehicle has reached its destination.
+    segment: Optional[str]  #: Road or connector the vehicle is on, if it is in traffic.
+    cosim_controlled: bool  #: Whether the co-simulator drives the vehicle, not METS-R.
+    destination: Optional[str]  #: Road the vehicle is travelling to, if it has a trip.
 
     @property
     def arrived(self):
@@ -46,6 +49,17 @@ class VehicleState:
         cannot depart from. Such a vehicle never moves.
         """
         return self.has_trip and not self.on_road and self.queued_road is None
+
+
+@dataclass(frozen=True)
+class CoSimPose:
+    """Pose of a private vehicle which the co-simulator drives, to send to METS-R."""
+
+    id: int  #: METS-R ID of the vehicle.
+    position: Tuple[float, float, float]  #: Middle of the front bumper, at road level.
+    bearing: float  #: Degrees clockwise from North (+Y).
+    speed: float  #: Meters per second.
+    segment: Optional[str] = None  #: Road or connector the vehicle is on, if known.
 
 
 class METSRClient:
@@ -228,6 +242,103 @@ class METSRClient:
         states = {record["vehicleId"]: self._parse_vehicle(record) for record in records}
         return [states[vehicle] for vehicle in id]
 
+    def set_cosim_road(self, id):
+        """Hand roads over to the co-simulator, along with the connectors touching them.
+
+        Returns:
+            The IDs of the roads which METS-R cannot hand over yet, for example because a
+            vehicle is entering one. They can be requested again on a later tick.
+        """
+        return self._control_roads("setCoSimRoad", "hand over", id)  # See _control_roads
+
+    def release_cosim_road(self, id):
+        """Give roads back to METS-R from the co-simulator.
+
+        Returns:
+            The IDs of the roads which METS-R cannot take back yet. They can be released
+            again on a later tick.
+        """
+        return self._control_roads("releaseCoSimRoad", "take back", id)  # Same replies
+
+    def initialize_cosim_vehicle(
+        self, vehID, position, bearing, speed, destination, length
+    ):
+        """Create a private vehicle on a road or connector given to the co-simulator.
+
+        METS-R picks the lane from the position, which is the middle of the front bumper,
+        and from the bearing. It rejects a position where the vehicle overlaps another.
+        """
+        x, y, z = position  # Map coordinates, as in `VehicleState`
+        self._control(
+            "initializeCoSimVeh",  # Creates the vehicle already under co-simulation
+            f"create a vehicle at {position}",  # Completes the error message
+            vehicleId=vehID,  # A new ID: METS-R rejects one which is in use
+            isPrivate=True,  # METS-R creates only private vehicles this way
+            x=x,  # Front of the vehicle, as for all METS-R positions
+            y=y,  # Front of the vehicle, as for all METS-R positions
+            z=z,  # Height of the road; METS-R uses 0 if it is missing
+            bearing=bearing,  # Degrees clockwise from North
+            speed=speed,  # Meters per second; METS-R rejects negative speeds
+            transformCoordinates=True,  # Positions are in map coordinates, as elsewhere
+            destinationRoadId=destination,  # Must be a road with a METS-R zone
+            vehicleLength=length,  # Meters, as for trips
+        )
+
+    def teleport_cosim_vehicle(self, poses):
+        """Update METS-R's record of vehicles which the co-simulator drives.
+
+        The segment of each `CoSimPose` decides what METS-R does with the vehicle:
+
+        * `None`: it keeps the vehicle on the road or connector it has on record.
+        * A road or connector the co-simulator controls: it moves the vehicle there.
+        * A road METS-R controls: it takes the vehicle back, and drives it from then on.
+
+        Vehicles which METS-R drives are rejected unless the segment is one of its roads.
+
+        Returns:
+            For each pose, in order, whether METS-R took the vehicle back.
+        """
+        records = [  # One record per vehicle, in the order of the poses
+            dict(
+                vehicleId=pose.id,  # Vehicle created by this client
+                isPrivate=True,  # Scenic creates only private vehicles
+                x=pose.position[0],  # Front of the vehicle, as for all METS-R positions
+                y=pose.position[1],  # Front of the vehicle, as for all METS-R positions
+                z=pose.position[2],  # Height of the road
+                bearing=pose.bearing,  # Degrees clockwise from North
+                speed=pose.speed,  # Meters per second; kept when METS-R takes it back
+                transformCoordinates=True,  # Positions are in map coordinates
+                segmentId=pose.segment,  # Sent as null if `None`, which METS-R ignores
+            )
+            for pose in poses  # Every vehicle is updated in a single request
+        ]
+        ids = [pose.id for pose in poses]  # To name the vehicles in errors
+        # Raises an error if METS-R rejects any pose, for example for a vehicle it drives.
+        results = self._control_vehicles("teleportCoSimVeh", "update", ids, records)
+        # METS-R's "controlMode" only repeats the request, so check the release itself.
+        return [result["releasedFromCoSim"] for result in results]
+
+    def reach_dest(self, id):
+        """Tell METS-R that private vehicles have reached their destinations.
+
+        METS-R cannot see vehicles arrive on roads which the co-simulator controls.
+        """
+        records = [dict(vehicleId=vehicle, isPrivate=True) for vehicle in id]  # One each
+        self._control_vehicles("reachDest", "end the trips of", id, records)  # Or raise
+
+    def control_vehicle(self, vehID, acc):
+        """Set the acceleration of a private vehicle for the next tick, in m/s².
+
+        This overrides METS-R's car-following model for that tick.
+        """
+        self._control(
+            "controlVeh",  # Takes effect between this tick and the next
+            f"set the acceleration of vehicle {vehID}",  # Completes the error message
+            vehicleId=vehID,  # Vehicle created by this client
+            isPrivate=True,  # Scenic creates only private vehicles
+            acceleration=acc,  # Meters per second squared
+        )
+
     @staticmethod
     def _parse_vehicle(record):
         return VehicleState(
@@ -238,6 +349,9 @@ class METSRClient:
             on_road=record["onRoad"] or record["onConnector"],
             queued_road=record.get("queuedRoadId"),
             has_trip=record["state"] != _NO_TRIP,
+            segment=record.get("segmentId"),  # Missing unless on a road or connector
+            cosim_controlled=record.get("controlMode") == "cosim",  # Missing if queued
+            destination=record.get("destinationRoadId"),  # None if there is no trip
         )
 
     @staticmethod
@@ -267,6 +381,37 @@ class METSRClient:
         if result["status"] != "ok":
             reason = result.get("message", "no reason given; see the METS-R log")
             raise METSRError(f"METS-R could not {description}: {reason}")
+
+    def _control_roads(self, message_type, action, roads):
+        """Send a request about roads, returning those which METS-R refused for now."""
+        records = self._request(message_type, data=list(roads))["data"]  # One per road
+        blocked = []  # Roads to request again on a later tick
+        for record in records:  # Every record names its road
+            road = record["roadId"]  # Present whether the record succeeded or not
+            if record["status"] == "ok":  # Handed over or taken back
+                continue  # Nothing more to do for this road
+            if record.get("retryable", False):  # For example, a vehicle is entering it
+                blocked.append(road)  # The caller decides when to ask again
+                continue  # Not an error
+            # METS-R will never accept this road, for example if it doesn't exist.
+            reason = record.get("message", "no reason given; see the METS-R log")
+            raise METSRError(f"METS-R could not {action} road {road}: {reason}")  # Stop
+        return blocked  # Empty if METS-R accepted every road
+
+    def _control_vehicles(self, message_type, description, ids, records):
+        """Send a request with a record per vehicle, raising an error if any fail."""
+        if not records:  # METS-R rejects some requests which have no records
+            return []  # There is nothing to do or to report
+        results = self._request(message_type, data=records)["data"]  # In request order
+        failed = {  # Reason for each vehicle whose record failed
+            # Failed records give the reason in "message", like those of `_control`.
+            vehicle: result.get("message", "no reason given; see the METS-R log")
+            for vehicle, result in zip(ids, results)  # Successes may not name the vehicle
+            if result["status"] != "ok"  # Failures have the status "error"
+        }
+        if failed:  # METS-R has still applied the other records
+            raise METSRError(f"METS-R could not {description} vehicles: {failed}")  # Stop
+        return results  # So that callers can read other fields
 
     def _request(self, message_type, **fields):
         """Send a request and return its reply, which may have failures in its records."""
