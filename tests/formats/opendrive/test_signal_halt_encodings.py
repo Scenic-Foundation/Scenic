@@ -796,11 +796,7 @@ def test_town05_signals_are_tagged_from_type_codes(getAssetPath):
 def _navy_halt_lines(ax):
     from matplotlib.colors import to_hex
 
-    return [
-        line
-        for line in ax.lines
-        if to_hex(line.get_color()).lower() == "#1e3a8a"
-    ]
+    return [line for line in ax.lines if to_hex(line.get_color()).lower() == "#1e3a8a"]
 
 
 def test_halt_lines_sharing_a_station_are_drawn_once(tmp_path):
@@ -885,3 +881,89 @@ def test_traffic_light_defaults_to_the_stop_line(tmp_path):
 
     with pytest.raises(ValueError, match="signalPosition"):
         network.show(signalPosition="middle")
+
+
+def test_sampled_curve_does_not_put_the_halt_on_the_exit_lanes(tmp_path):
+    """Chords are shorter than the file length; the halt stays on the approach.
+
+    Orientation ``-`` would select the lanes leaving the junction if the halt
+    missed the road-end check. The arriving lane is OpenDRIVE id -1.
+    """
+    import math
+
+    arc_length = 20.0
+    curvature = 0.1
+    radius = 1.0 / curvature
+    turn = arc_length * curvature
+    arc_end_x = 5.0 + radius * math.sin(turn)
+    arc_end_y = radius - radius * math.cos(turn)
+    arc_hdg = turn
+    connector_length = 12.0
+    east_x = arc_end_x + connector_length * math.cos(arc_hdg)
+    east_y = arc_end_y + connector_length * math.sin(arc_hdg)
+    road_length = 5.0 + arc_length
+    xml = f"""<?xml version="1.0" encoding="UTF-8"?>
+<OpenDRIVE>
+  <header revMajor="1" revMinor="4" name="curved_contact" version="1.0"/>
+  <road name="West" length="{road_length}" id="1" junction="-1">
+    <link><successor elementType="junction" elementId="100"/></link>
+    <planView>
+      <geometry s="0" x="0" y="0" hdg="0" length="5"><line/></geometry>
+      <geometry s="5" x="5" y="0" hdg="0" length="{arc_length}">
+        <arc curvature="{curvature}"/>
+      </geometry>
+    </planView>
+    <lanes>{_TWOWAY_LANES}</lanes>
+    <signals>
+      <signal s="{road_length - 1.5}" t="-4.5" id="1" name="light" dynamic="yes"
+              orientation="-" zOffset="0" type="1000001" country="OpenDRIVE"
+              subtype="-1" value="-1"/>
+    </signals>
+  </road>
+  <road name="East" length="20" id="2" junction="-1">
+    <link><predecessor elementType="junction" elementId="100"/></link>
+    <planView>
+      <geometry s="0" x="{east_x}" y="{east_y}" hdg="{arc_hdg}" length="20">
+        <line/>
+      </geometry>
+    </planView>
+    <lanes>{_TWOWAY_LANES}</lanes>
+  </road>
+  <road name="Connector" length="{connector_length}" id="10" junction="100">
+    <link>
+      <predecessor elementType="road" elementId="1" contactPoint="end"/>
+      <successor elementType="road" elementId="2" contactPoint="start"/>
+    </link>
+    <planView>
+      <geometry s="0" x="{arc_end_x}" y="{arc_end_y}" hdg="{arc_hdg}" length="{connector_length}">
+        <line/>
+      </geometry>
+    </planView>
+    <lanes>
+      <laneOffset s="0" a="0" b="0" c="0" d="0"/>
+      <laneSection s="0">
+        <center><lane id="0" type="none" level="false"/></center>
+        <right>
+          <lane id="-1" type="driving" level="false">
+            <link><predecessor id="-1"/><successor id="-1"/></link>
+            <width sOffset="0" a="3.5" b="0" c="0" d="0"/>
+          </lane>
+        </right>
+      </laneSection>
+    </lanes>
+  </road>
+  <junction name="J" id="100">
+    <connection id="0" incomingRoad="1" connectingRoad="10" contactPoint="start">
+      <laneLink from="-1" to="-1"/>
+    </connection>
+  </junction>
+</OpenDRIVE>
+"""
+    network = load_network(tmp_path, xml)
+    west = road_by_id(network, 1)
+    lanes = lanes_by_id(west)
+    light = signal_on(west, 1)
+    assert light.stoppingS == pytest.approx(west.centerline.length)
+    assert abs(west.centerline.length - road_length) > 1e-4
+    assert light.stoppingPositionOn(lanes[-1]) is not None
+    assert light.stoppingPositionOn(lanes[1]) is None

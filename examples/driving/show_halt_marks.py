@@ -5,8 +5,8 @@ Run from the repository root:
     .venv/bin/python examples/driving/show_halt_marks.py
 """
 
-import tempfile
 from pathlib import Path
+import tempfile
 
 import matplotlib.pyplot as plt
 
@@ -122,8 +122,8 @@ def main():
         path.write_text(MAP)
         network = Network.fromFile(path, useCache=False)
     # signalPosition="pole" draws each traffic light at its physical s/t.
-# The default, "halt", draws it on the stop line of the lanes it controls.
-network.show()
+    # The default, "halt", draws it on the stop line of the lanes it controls.
+    network.show()
     plt.gca().set_aspect("equal")
     plt.show()
 

@@ -1267,11 +1267,16 @@ class Signal:
         return self.hasTag(SignalTag.TURN_ON_RED_ALLOWED)
 
 
-def _haltMarkTransform(ax, transforms, center, slot):
-    """Point-sized mark anchored at ``center``, stepped sideways when ``slot`` > 0."""
-    # Point coordinates, then pixels, then the halt point's display position.
+def _haltMarkTransform(ax, transforms, center, slot, angle=0.0):
+    """Point-sized mark anchored at ``center``, stepped sideways when ``slot`` > 0.
+
+    ``angle`` rotates the mark in the point frame before it is placed. Zero
+    leaves the mark upright on screen.
+    """
+    # Local rotation, then a sideways step, then pixels, then the data point.
     return (
-        transforms.Affine2D().translate(slot * 14, 0)
+        transforms.Affine2D().rotate(angle)
+        + transforms.Affine2D().translate(slot * 14, 0)
         + transforms.Affine2D().scale(ax.figure.dpi / 72.0)
         + transforms.ScaledTranslation(center.x, center.y, ax.transData)
     )
@@ -1354,10 +1359,14 @@ def _maneuverMark(signal, lane) -> str:
     return " ".join(letter for kind, letter in _MANEUVER_MARKS if kind in present)
 
 
-def _showTrafficLight(ax, patches, transforms, center, slot):
-    """Draw an upright signal head in point-size, anchored at ``center``."""
+def _showTrafficLight(ax, patches, transforms, center, slot, angle):
+    """Draw a signal head perpendicular to the stop line, anchored at ``center``.
+
+    The head is tall in its local +y. ``angle`` is the stop line's direction,
+    so that tall axis stands perpendicular to the line.
+    """
     width, height = 8, 20
-    transform = _haltMarkTransform(ax, transforms, center, slot)
+    transform = _haltMarkTransform(ax, transforms, center, slot, angle)
     ax.add_patch(
         patches.Rectangle(
             (-width / 2, -height / 2),
@@ -1555,7 +1564,7 @@ class Network:
 
         :meta private:
         """
-        return 41
+        return 43
 
     class DigestMismatchError(Exception):
         """Exception raised when loading a cached map not matching the original file."""
@@ -1916,9 +1925,10 @@ class Network:
         single line spanning those lanes. A stop sign is a red octagon and an
         all-way stop uses the same sign, both on that line. A yield is a
         downward triangle. A traffic light is a box with red, yellow, and
-        green circles. By default the head sits on the stop line; pass
-        ``signalPosition="pole"`` to put it at the signal's physical
-        ``s``/``t`` instead. A letter names the maneuvers that head controls
+        green circles, drawn perpendicular to the stop line. By default the
+        head sits on the stop line; pass ``signalPosition="pole"`` to put it
+        at the signal's physical ``s``/``t`` instead. A letter names the
+        maneuvers that head controls
         on the lane it is drawn for: L left, S straight, R right, U u-turn.
         Marks that share a point are stepped sideways so each one stays visible.
         """
@@ -1982,15 +1992,20 @@ class Network:
                 slot = marks_here.get(place, 0)
                 marks_here[place] = slot + 1
                 if signal.isTrafficLight:
-                    _showTrafficLight(ax, patches, transforms, anchor, slot)
+                    line_angle = math.atan2(right.y - left.y, right.x - left.x)
+                    _showTrafficLight(ax, patches, transforms, anchor, slot, line_angle)
                     if label:
+                        along = line_angle + math.pi / 2
                         ax.annotate(
                             label,
                             xy=(anchor.x, anchor.y),
-                            xytext=(slot * 14, 16),
+                            xytext=(
+                                slot * 14 + 18 * math.cos(along),
+                                18 * math.sin(along),
+                            ),
                             textcoords="offset points",
                             ha="center",
-                            va="bottom",
+                            va="center",
                             fontsize=10,
                             fontweight="bold",
                             color="#0F172A",
@@ -2029,9 +2044,7 @@ class Network:
                 zorder=4,
             )
 
-    def show(
-        self, labelIncomingLanes=False, showCurbArrows=False, signalPosition="halt"
-    ):
+    def show(self, labelIncomingLanes=False, showCurbArrows=False, signalPosition="halt"):
         """Render a schematic of the road network for debugging.
 
         If you call this function directly, you'll need to subsequently call

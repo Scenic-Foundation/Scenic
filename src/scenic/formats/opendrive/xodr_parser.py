@@ -1263,8 +1263,17 @@ class Road:
                 sec.group = backwardGroup
                 sec.road = road
                 del sec._original_lane
+        # Sampled curves are shorter than the file length. Scale every signal
+        # station by that ratio so file s and the drawn centerline share one
+        # coordinate. A halt at the file's road end then lands on the drawn end.
+        drawn = road.centerline.length
+        ratio = drawn / self.length if self.length else 1.0
         for signal in roadSignals:
             signal.road = road
+            if signal.s is not None:
+                signal.s *= ratio
+            if signal.stoppingS is not None:
+                signal.stoppingS *= ratio
 
         road._propagateSignals()
 
