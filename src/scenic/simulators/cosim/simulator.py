@@ -257,7 +257,7 @@ class CosimSimulation(DrivingSimulation):
         # Start the visualization once
         verbosePrint(f"Initializing METS-R visualization server")
 
-        self.valid_metsr_roads = self.metsr_client.query_road()['id_list']
+        self.valid_metsr_roads = self.lane_map.roads  # IDs of METS-R's roads
 
         self.network_helper = network_cache(self.workspace,
                                             self.scenic_to_metsr_map,
@@ -446,7 +446,7 @@ class CosimSimulation(DrivingSimulation):
                     print(f"Failed spawn was: {obj.name}, collision caused by: {danger_veh.name}")
                     print(f"Displaying Collision veh details")
                     for veh in [obj, danger_veh]:
-                        print("Metsr rep ",veh_data[veh]["x"], veh_data[veh]["y"])
+                        print("Metsr rep ", *veh_data[veh].position[:2])  # Its x and y
                         print(f"Scenic rep: {veh.position}") 
                 else:
                     print(f'No collision detected')
@@ -602,10 +602,11 @@ class CosimSimulation(DrivingSimulation):
         
         return objects properties from the METSR simulator
         """
-        raw_data = self.obj_data_cache[obj]
-        position = Vector(raw_data["x"], raw_data["y"], raw_data["z"] if raw_data["z"] is not None else 0)
-        speed = raw_data["speed"]
-        bearing = math.radians(-raw_data["bearing"])
+        state = self.obj_data_cache[obj]  # METS-R's `VehicleState` of the car
+        x, y, z = state.position  # Front of the car, in METS-R
+        position = Vector(x, y, z if z is not None else 0)  # Road level if z is unknown
+        speed = state.speed  # Meters per second
+        bearing = math.radians(-state.bearing)  # As a Scenic heading
         globalOrientation = Orientation.fromEuler(bearing,0,0)
         yaw, pitch, roll = obj.parentOrientation.localAnglesFor(globalOrientation)
         velocity = Vector(0, speed, 0).rotatedBy(yaw)
@@ -862,17 +863,22 @@ class CosimSimulation(DrivingSimulation):
                         metsr_road = roads[0].split("_")[0]
                     if metsr_road in self.network_helper.metsr_represented_roads:
                         road_id = metsr_road
-                if veh_data["roadID"] != road_id and road_id is not None: # Entering new road within metsr network
+                # Entering a new road
+                if veh_data.segment != road_id and road_id is not None:
                     self.metsr_client.enter_next_road(vehID, roadID=road_id, private_veh = True)
-                    print(f"moving: {vehID} to road: {road_id} with prev: {veh_data['roadID']}")
+                    print(
+                        f"moving: {vehID} to road: {road_id} "
+                        f"with prev: {veh_data.segment}"
+                    )  # The road METS-R had it on
                     # print(f"Key was: {key} mapping was: {roads} concrete was: {metsr_road}")
-                    if road_id == veh_data["destRoadID"]:
+                    if road_id == veh_data.destination:  # Reached the end of its trip
                         self.completed_route[obj] = True
                         obj.finished_route = self.count
           
             bearing = _utils.get_metsr_rotation(obj.carlaActor.get_transform().rotation.yaw)
             # Check if objects are desynchronized
-            if not math.isclose(loc.x, veh_data['x']) or not math.isclose(-loc.y, veh_data['y']):
+            x, y, _ = veh_data.position  # Where METS-R has the car
+            if not math.isclose(loc.x, x) or not math.isclose(-loc.y, y):  # Out of sync
                 pass
                 # if vehID != 0:
                 #     print(f"teleporting cosim veh: {vehID} to {loc.x, -loc.y} from orig loc: {veh_data['x'], veh_data['y']} with old road id: {veh_data['roadID']} and new: {road_id}")
@@ -906,7 +912,8 @@ class CosimSimulation(DrivingSimulation):
             if road not in self.network_helper.metsr_represented_roads:
                 continue
             elif road not in self.metsr_road_cache:
-                start = self.metsr_client.query_centerline(road,lane_index=0,transform_coords=True)["DATA"][0]["centerline"][0]
+                (record,) = self.metsr_client.query_centerline([road], 0)  # Of lane 0
+                start = record["centerline"][0]  # Start of the lane
                 self.metsr_road_cache[road] = start
             else:
                 start = self.metsr_road_cache[road]
@@ -972,7 +979,7 @@ class CosimSimulation(DrivingSimulation):
             obj.spawn_guard = max(0, obj.spawn_guard - self.sim_ticks_per_carla) # Total client ticks, always > 0
 
             # Skip vehicles which have not entered the roadway or have completed their route 
-            if ('roadID' not in veh_data) or obj in self.completed_route:
+            if veh_data.segment is None or obj in self.completed_route:  # Not in traffic
                 if obj.carla_actor_flag:
                     print(f"Removing obj: {obj.name} after completeing route")
                     self.remove_bubble_object(obj) # TODO this is a feature for the case studies not the simulator interface itself
@@ -983,9 +990,10 @@ class CosimSimulation(DrivingSimulation):
                         obj.finished_route = self.count
                 continue
             else:
-                self.road_pop_density[veh_data['roadID']] += 1
+                if veh_data.segment in self.road_pop_density:  # On a road, not a junction
+                    self.road_pop_density[veh_data.segment] += 1
 
-            metsr_road = veh_data["roadID"]
+            metsr_road = veh_data.segment  # Road or connector the car is on
             if metsr_road in self.carla_control_roads:
                 outside_bubble = False
             else:
@@ -996,7 +1004,10 @@ class CosimSimulation(DrivingSimulation):
                 if obj.carla_actor_flag:
                     if obj.spawn_guard == 0: # only remove vehicles AFTER entering a new non-CoSim road
                         print(f"Removing bubble object: {obj.name} at {self.count} with road: {metsr_road} at step {self.count}")
-                        print(f"Obj was in position {obj.position} with metsr position: {veh_data['x'], veh_data['y']}" )
+                        print(
+                            f"Obj was in position {obj.position} with metsr position: "
+                            f"{veh_data.position[:2]}"
+                        )  # x and y of its front in METS-R
                         self.remove_bubble_object(obj)
                     else:
                         continue
@@ -1005,7 +1016,11 @@ class CosimSimulation(DrivingSimulation):
                 if not obj.carla_actor_flag:
                     success = self.createObjectInCarla(obj,update_velocity=True)      
                     if success: 
-                        print(f'creating Obj: {obj.name} : METS-R properties were: {veh_data["x"], veh_data["y"]} with road: {veh_data["roadID"]} at {self.count}')     
+                        print(
+                            f"creating Obj: {obj.name} : METS-R properties were: "
+                            f"{veh_data.position[:2]} with road: {veh_data.segment} "
+                            f"at {self.count}"
+                        )  # x and y of its front, and its road or connector, in METS-R
                         self.carla_actors.append(obj)
                         if obj in self.metsr_actors:
                             self.metsr_actors.remove(obj)
@@ -1190,13 +1205,17 @@ class CosimSimulation(DrivingSimulation):
             else:
                 if not obj.autopilot_action: # Default is autopilot 
                     target_acc = obj.target_acceleration if hasattr(obj, "target_accleration") else 0 # apply, if no action is taken no movement
-                    self.metsr_client.control_vehicle(self.getMetsrPrivateVehId(obj), target_acc, private_veh=True)
+                    vehicle_id = self.getMetsrPrivateVehId(obj)  # The car's METS-R ID
+                    self.metsr_client.control_vehicle(vehicle_id, target_acc)  # Private
                 if hasattr(obj, "trajectory"):
                     if obj.trajectory and not obj.autopilot_action:
                         if not self.trajectory_is_active:
                             metsr_trajectory = self.generate_metsr_trajectory(obj.trajectory)
                             if metsr_trajectory:
-                                self.metsr_client.update_vehicle_route(self.getMetsrPrivateVehId(obj), metsr_trajectory, private_veh=True)
+                                vehicle_id = self.getMetsrPrivateVehId(obj)  # METS-R ID
+                                self.metsr_client.update_vehicle_route(
+                                    vehicle_id, metsr_trajectory
+                                )  # Private car, as the client only handles those
                                 self.trajectory_is_active = True
 
 
@@ -1209,20 +1228,8 @@ class CosimSimulation(DrivingSimulation):
 
         Convert proposed METS-R trajectory to a sequence of equivalent Lane's
         """
-        cosim_data = self.metsr_client.query_coSimVehicle()
-        trajectory = None
-        if obj.carla_actor_flag:
-            VehID = self.getMetsrPrivateVehId(obj) 
-            for data_entry in cosim_data['DATA']:
-                if data_entry['ID'] == VehID:
-                    route_data = data_entry['route']
-                    trajectory = self.generate_carla_trajectory(route = route_data, obj=obj)
-        
-        if trajectory is None:
-            route = obj.route
-            trajectory = self.generate_carla_trajectory(route=route, obj=obj)
-        
-        return trajectory
+        # The roads chosen when the car was created in METS-R.
+        return self.generate_carla_trajectory(route=obj.route, obj=obj)
     
     def generate_carla_trajectory(self, route: list[str], obj: Object) -> list[Lane]:
         """
@@ -1235,7 +1242,8 @@ class CosimSimulation(DrivingSimulation):
          :type route: List[str]
         """
         end = route[-1]
-        target_end = self.metsr_client.query_centerline(end,lane_index=0,transform_coords=True)["DATA"][0]["centerline"][1]
+        (record,) = self.metsr_client.query_centerline([end], 0)  # Lane 0 of last road
+        target_end = record["centerline"][-1]  # End of that lane
 
         target_start = carla.Location(obj.position.x, -obj.position.y, 0) # convert METS-R points to CARLA
         target_end = carla.Location(target_end[0], -target_end[1], 0)
@@ -1255,16 +1263,10 @@ class CosimSimulation(DrivingSimulation):
         Query metsr for state infomation on vehicle's default is all vehicles
         """
         if objects is None: # all objects by defualt
-            obj_veh_ids = [self.getMetsrPrivateVehId(obj) for obj in self.objects]
-            raw_veh_data = self.metsr_client.query_vehicle(obj_veh_ids, True, True)
-            all_veh_data = {obj: raw_veh_data['DATA'][i] for i, obj in enumerate(self.objects)}
-        else:           
-            obj_veh_ids = [self.getMetsrPrivateVehId(obj) for obj in objects]
-            raw_veh_data = self.metsr_client.query_vehicle(obj_veh_ids, True, True)
-            all_veh_data = {obj: raw_veh_data['DATA'][i] for i, obj in enumerate(objects)}
-
-        assert len(raw_veh_data['DATA']) == len(obj_veh_ids), f'Inconsistent query result from METS-R client'
-        return all_veh_data
+            objects = self.objects
+        obj_veh_ids = [self.getMetsrPrivateVehId(obj) for obj in objects]  # METS-R IDs
+        states = self.metsr_client.query_vehicle(obj_veh_ids)  # In the same order
+        return dict(zip(objects, states))  # The `VehicleState` of each object
     
 
     def _save_metsr_state(self, file_name=None) -> None:
@@ -1314,9 +1316,16 @@ class CosimSimulation(DrivingSimulation):
             if expected:
                 expected_pos = expected[i]
             else:
-                expected_pos = [veh_data["x"], veh_data["y"]]
+                expected_pos = veh_data.position[:2]  # Where METS-R has the car
 
             if not math.isclose(obj.position.x, expected_pos[0]) or not math.isclose(obj.position.y, expected_pos[1]):
-                print(f"Obj: {obj.name} on road: {veh_data['roadID']} is out of sync discrepancy is:")
-                print(f'(METSR : SCENIC) : x: {veh_data["x"], obj.position.x} y: {veh_data["y"], obj.position.y} z {veh_data["y"], obj.position.y}')
+                x, y, z = veh_data.position  # Where METS-R has the car
+                print(
+                    f"Obj: {obj.name} on road: {veh_data.segment} is out of sync "
+                    "discrepancy is:"
+                )  # Its road or connector in METS-R
+                print(
+                    f"(METSR : SCENIC) : x: {x, obj.position.x} y: {y, obj.position.y} "
+                    f"z {z, obj.position.z}"
+                )  # Each coordinate in both
 
