@@ -85,67 +85,15 @@ class METSRSimulation(Simulation):
         self.vehicle_ids[obj] = vehicle_id
 
     def createAtPosition(self, obj):
-        lane = self.lane_map.laneAt(obj.position, obj.heading)
-        if lane is None:
-            raise METSRError(f"METS-R's map has no lane near {obj.position}")
-        heading = self.lane_map.headingAt(lane, obj.position)
-        front = scenicToMETSR(obj.position, heading, self.front_offsets[obj])
-        locations = self.lane_map.locate(front, lane)
-        if not locations:
-            raise METSRError(
-                f"the front of the car is past the end of road {lane.segment}"
-            )
-
+        offset = self.front_offsets[obj]  # From the center of the car to its front
+        _, _, locations = locateFront(self.lane_map, obj, offset)  # Where its front is
         # Make sure there is a route from this position before creating the vehicle.
-        lane, remaining, route = self.findRoute(locations, obj.destination)
-
-        vehicle_id = self.newVehicleID()
-        self.client.generate_trip_between_roads(
-            vehicle_id, lane.source_road, route[-1], obj.length
-        )
-        # METS-R always starts trips at the beginning of a road, so move the vehicle along it.
-        self.client.teleport_digital_twin_vehicle(
-            vehicle_id,
-            lane.segment,
-            distance_to_segment_end=remaining,
-            **{"connector_path_id" if lane.in_intersection else "lane_index": lane.index},
-        )
-        if not lane.in_intersection:
-            # In an intersection, METS-R has already routed the vehicle via the target road,
-            # and doesn't allow changing its route.
-            self.client.update_vehicle_route(vehicle_id, route)
+        lane, remaining, route = findRoute(
+            self.client, self.lane_map, locations, obj.destination
+        )  # The location to start from, and the roads to follow
+        vehicle_id = self.newVehicleID()  # The vehicle's METS-R ID
+        startTrip(self.client, vehicle_id, lane, remaining, route, obj.length)
         return vehicle_id
-
-    def findRoute(self, locations, destination):
-        """Find a route to a destination from one of several locations in METS-R.
-
-        Returns:
-            The lane and remaining distance of the location, and the METS-R roads to follow.
-        """
-        if isinstance(destination, LinearElement):
-            road = self.lane_map.roadOf(destination)
-            if road is None:
-                raise METSRError(f"METS-R's map does not have {destination}")
-            candidates = [road]
-        elif destination == -1:
-            candidates = random.sample(self.lane_map.roads, len(self.lane_map.roads))
-        else:
-            raise METSRError(
-                "a car starting at a position must have a road or -1 as its destination"
-            )
-        for road in candidates:
-            routes = []
-            for lane, remaining in locations:
-                if destination == -1 and road == lane.target_road:
-                    continue  # The car would already be there
-                segments = self.client.query_route_between_roads(lane.target_road, road)
-                if segments:
-                    roads = [s for s in segments if s in self.lane_map.roads]
-                    routes.append((lane, remaining, roads))
-            if routes:
-                return min(routes, key=lambda route: len(route[2]))
-        start = locations[0][0].source_road
-        raise METSRError(f"METS-R has no route from road {start} to {destination}")
 
     def createInZone(self, obj):
         if obj.position != Vector(0, 0, 0):
@@ -205,3 +153,75 @@ class METSRSimulation(Simulation):
             pitch=pitch,
             roll=roll,
         )
+
+
+def locateFront(lane_map, obj, offset):
+    """Find where the front of an object is on METS-R's lanes.
+
+    Args:
+        lane_map: The `LaneMap` of the METS-R map.
+        obj: The object, which must be on or near a lane.
+        offset: The `frontOffset` of the object.
+
+    Returns:
+        The Scenic heading of the object's lane, the METS-R position of its front, and the
+        lanes the front may be on, with the distances to their ends, as from
+        `LaneMap.locate`.
+    """
+    lane = lane_map.laneAt(obj.position, obj.heading)
+    if lane is None:
+        raise METSRError(f"METS-R's map has no lane near {obj.position}")
+    heading = lane_map.headingAt(lane, obj.position)
+    front = scenicToMETSR(obj.position, heading, offset)
+    locations = lane_map.locate(front, lane)
+    if not locations:
+        raise METSRError(f"the front of the car is past the end of road {lane.segment}")
+    return heading, front, locations  # Everything needed to create the vehicle there
+
+
+def findRoute(client, lane_map, locations, destination):
+    """Find a route to a destination from one of several locations in METS-R.
+
+    Returns:
+        The lane and remaining distance of the location, and the METS-R roads to follow.
+    """
+    if isinstance(destination, LinearElement):
+        road = lane_map.roadOf(destination)
+        if road is None:
+            raise METSRError(f"METS-R's map does not have {destination}")
+        candidates = [road]
+    elif destination == -1:
+        candidates = random.sample(lane_map.roads, len(lane_map.roads))
+    else:
+        raise METSRError(
+            "a car starting at a position must have a road or -1 as its destination"
+        )
+    for road in candidates:
+        routes = []
+        for lane, remaining in locations:
+            if destination == -1 and road == lane.target_road:
+                continue  # The car would already be there
+            segments = client.query_route_between_roads(lane.target_road, road)
+            if segments:
+                roads = [s for s in segments if s in lane_map.roads]
+                routes.append((lane, remaining, roads))
+        if routes:
+            return min(routes, key=lambda route: len(route[2]))
+    start = locations[0][0].source_road
+    raise METSRError(f"METS-R has no route from road {start} to {destination}")
+
+
+def startTrip(client, vehicle_id, lane, remaining, route, length):
+    """Create a private vehicle for METS-R to drive, at a location from `findRoute`."""
+    client.generate_trip_between_roads(vehicle_id, lane.source_road, route[-1], length)
+    # METS-R always starts trips at the beginning of a road, so move the vehicle along it.
+    client.teleport_digital_twin_vehicle(
+        vehicle_id,
+        lane.segment,
+        distance_to_segment_end=remaining,
+        **{"connector_path_id" if lane.in_intersection else "lane_index": lane.index},
+    )
+    if not lane.in_intersection:
+        # In an intersection, METS-R has already routed the vehicle via the target road,
+        # and doesn't allow changing its route.
+        client.update_vehicle_route(vehicle_id, route)

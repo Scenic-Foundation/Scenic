@@ -1,8 +1,9 @@
 from scenic.core.simulators import Simulation, Simulator
 from scenic.core.vectors import Orientation, Vector
 from scenic.syntax.veneer import verbosePrint
-from scenic.simulators.metsr.client import METSRClient
-from scenic.simulators.metsr.util import build_metsr_vis_url
+from scenic.simulators.metsr.client import METSRClient, METSRError
+from scenic.simulators.metsr.simulator import findRoute, locateFront, startTrip
+from scenic.simulators.metsr.utils import LaneMap, frontOffset
 from scenic.simulators.cosim.utils.utils import *
 from scenic.core.regions import CircularRegion, PolygonalRegion
 from scenic.core.object_types import Object
@@ -121,6 +122,7 @@ class CosimSimulator(DrivingSimulator):
         self.metsr_client = METSRClient(host=metsr_host,
                                 port=metsr_port,
                                 verbose=verbose)
+        self.lane_map = LaneMap(self.metsr_client, xml_map)  # To place cars on its lanes
         
         if self.render:
             verbosePrint(f"Starting METS-R visualization server, client will timeout in 30 seconds")
@@ -141,6 +143,7 @@ class CosimSimulator(DrivingSimulator):
             scene=scene,
             carla_client=self.carla_client,
             metsr_client=self.metsr_client,
+            lane_map=self.lane_map,
             timestep=self.timestep,
             sim_ticks_per_carla=self.sim_ticks_per_carla,
             sim_ticks_per_metsr=self.sim_ticks_per_metsr,
@@ -167,11 +170,31 @@ class CosimSimulator(DrivingSimulator):
 
 
 class CosimSimulation(DrivingSimulation):
-    def __init__(self, scene, carla_client, metsr_client, timestep, sim_ticks_per_carla, sim_ticks_per_metsr, tm, render ,record, mappings, xml_to_xodr_intersections,metsr_render_freq=10, bubble_size=100, run_name=None, metsr_viz_port=8080, **kwargs ):
+    def __init__(
+        self,
+        scene,
+        carla_client,
+        metsr_client,
+        lane_map,  # The `LaneMap` of METS-R's map
+        timestep,
+        sim_ticks_per_carla,
+        sim_ticks_per_metsr,
+        tm,
+        render,
+        record,
+        mappings,
+        xml_to_xodr_intersections,
+        metsr_render_freq=10,
+        bubble_size=100,
+        run_name=None,
+        metsr_viz_port=8080,
+        **kwargs,
+    ):
     
         # Carla and metrs simulators
         self.carla_client = carla_client
         self.metsr_client = metsr_client
+        self.lane_map = lane_map  # Where METS-R's lanes are, to create cars on them
         self.timestep = timestep    # Timestep for each step 
         self.sim_ticks_per_carla = sim_ticks_per_carla
         self.sim_ticks_per_metsr = sim_ticks_per_metsr
@@ -330,59 +353,39 @@ class CosimSimulation(DrivingSimulation):
                         "(this is not yet possible in CARLA)"
                     )
 
-    def createObjectInMetsr(self, obj: Object, route_generation_attempts=100, origin: str = None) -> None:
+    def createObjectInMetsr(self, obj: Object) -> None:
+        """Create a car in METS-R, controlled by whichever simulator controls its lane.
+
+        METS-R treats a lane as co-simulated if its road, or a road at either end of its
+        intersection, has been given to the co-simulator. Cars there are created under
+        co-simulation; cars elsewhere are created for METS-R to drive.
         """
-        Docstring for createObjectInMetsr
-        
-        :param obj: Cosimulation car object
-        :type obj: Scenic Object
+        offset = frontOffset(obj)  # From the center of the car to the point METS-R uses
+        vehicle_id = self.getMetsrPrivateVehId(obj)  # The car's METS-R ID
+        try:  # Any refusal from METS-R means the car cannot be created
+            # The heading of the car's lane, and where its front is.
+            heading, front, locations = locateFront(self.lane_map, obj, offset)
+            lane, remaining, route = findRoute(
+                self.metsr_client, self.lane_map, locations, obj.destination
+            )  # The lane its front is on, and the roads to follow from there
+            ends = {lane.source_road, lane.target_road}  # Roads deciding who controls it
+            if ends & self.carla_control_roads.keys():  # Co-simulated, so CARLA drives it
+                self.metsr_client.initialize_cosim_vehicle(
+                    vehicle_id,  # The car's METS-R ID
+                    tuple(front),  # Position of the front, as METS-R expects
+                    -math.degrees(heading),  # Bearing, in degrees clockwise from North
+                    obj.speed,  # Initial speed
+                    route[-1],  # Destination road
+                    obj.length,  # Length of the car, in meters
+                )
+            else:  # METS-R drives it
+                startTrip(
+                    self.metsr_client, vehicle_id, lane, remaining, route, obj.length
+                )
+        except METSRError as e:  # Scenic's error for objects it could not create
+            raise SimulationCreationError(f"could not create {obj}: {e}") from e
+        obj.route = route  # Roads to follow, for CARLA's autopilot
 
-        Creates vehicle inside the METSR simulator
-        """    
-        dest = random.choice(self.spawn_points)
-        pos = utils.carlaToScenicPosition(dest.location)
-        for _ in range(route_generation_attempts): # max 20 tries
-            route = self.metsr_client.query_route(obj.position.x, obj.position.y, pos.x, pos.y, transform_coords=True)["DATA"][0]
-            if route != "KO":
-                if len(route['road_list']) > 1:
-                    break
-       
-        assert route != "KO", f"Failed to generate trajectory for obj in position (x,y) : {(obj.position.x, obj.position.y)}"
-        
-        obj.route = route['road_list']
-        call_kwargs = {
-            "vehID": self.getMetsrPrivateVehId(obj),
-            "origin": obj.route[0],
-            "destination": obj.route[-1],
-        }
-
-        self.metsr_client.generate_trip_between_roads(**call_kwargs)
-
-        vehID = self.getMetsrPrivateVehId(obj)
-
-        print(f"Creating obj: {self.getMetsrPrivateVehId(obj)}")
-
-        self.metsr_client.teleport_trace_replay_vehicle(vehID=vehID,
-                                        roadID=obj.route[0],
-                                        laneID=0,
-                                        x=obj.position.x, 
-                                        y=obj.position.y,  
-                                        private_veh = True, 
-                                        transform_coords=True)
-
-        # if obj.route[0] in self.carla_control_roads:
-        #     local_orientation = Orientation.fromEuler(obj.yaw, obj.pitch, obj.roll)
-        #     global_orientation = obj.parentOrientation * local_orientation
-        #     bearing, _, _ = global_orientation.eulerAngles
-        #     bearing = -math.degrees(bearing) % 360
-        #     # print(f"teleporting obj: {obj.name} to precise location with bearing: {bearing} ")
-        #     self.metsr_client.teleport_cosim_vehicle(vehID, obj.position.x, obj.position.y, bearing=bearing, private_veh = True, transform_coords = True)
-   
-        self.metsr_client.update_vehicle_route(self.getMetsrPrivateVehId(obj), route['road_list'], private_veh=True)
-        # print(f"Checking client synchronization after object creation")
-        # self.check_client_synchronization()
-        
-   
     def createObjectInCarla(self, obj: Object, update_velocity: bool = False) -> None:
         """
         Docstring for createObjectInCarla
@@ -529,11 +532,10 @@ class CosimSimulation(DrivingSimulation):
         :type ego: EgoCar 
 
         Special handling for spawning the Ego vehicle
-            (1) First spawn ego in METSR on the appropriate lane (set by Scenic)
-            (2) Teleport ego to the precise spawn location in MESTR
-            (3) Collect exact spawn location to define bubbble region
-            (4) Freeze CoSimulated regions inside METSR
-            (5) Spawn ego inside CARLA 
+            (1) Collect exact spawn location to define bubbble region
+            (2) Freeze CoSimulated regions inside METSR
+            (3) Create ego in METSR at its spawn location, under co-simulation
+            (4) Spawn ego inside CARLA 
         """
         obj.bubble = CircularRegion(center=[obj.position.x,
                                             obj.position.y],
@@ -1024,8 +1026,8 @@ class CosimSimulation(DrivingSimulation):
             assert key not in self.carla_control_roads, "Attempted to freeze already frozen lane"
             if key in self.network_helper.metsr_represented_roads: # Skip roads not recognized by metsr
                 print(f"Freezing road: {key}")
-                self.carla_control_roads[key] = True    # Keep track of frozen lanes
-                self.metsr_client.set_cosim_road(key)
+                if not self.metsr_client.set_cosim_road([key]):  # Handed over at once
+                    self.carla_control_roads[key] = True    # Keep track of frozen lanes
             
 
     def release_roads(self,keys: list[str]) -> None:
