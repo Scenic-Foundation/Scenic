@@ -408,11 +408,11 @@ class CosimSimulation(DrivingSimulation):
                     metsrBearing(heading),  # Bearing, in degrees clockwise from North
                     obj.speed,  # Initial speed
                     route[-1],  # Destination road
-                    obj.length,  # Length of the car, in meters
+                    None,  # No length: METS-R's default, which leaves room between CARLA's cars
                 )
             else:  # METS-R drives it
                 startTrip(
-                    self.metsr_client, vehicle_id, lane, remaining, route, obj.length
+                    self.metsr_client, vehicle_id, lane, remaining, route, None  # As above
                 )
         except METSRError as e:  # Scenic's error for objects it could not create
             raise SimulationCreationError(f"could not create {obj}: {e}") from e
@@ -679,7 +679,8 @@ class CosimSimulation(DrivingSimulation):
         assert hasattr(
             obj, "carla_actor_flag"
         ), f"Object is not assigned properly to a simulator instance"
-        if (obj.carla_actor_flag and obj.spawn_guard == 0) or obj.name == "ego":
+        # The ego's spawn_guard is never counted down, so it always reads from CARLA.
+        if (obj.carla_actor_flag and obj.spawn_guard == 0) or obj is self.ego:
             properties = self.getCarlaProperties(obj, properties)
         else:
             properties = self.getMetsrProperties(obj, properties)
