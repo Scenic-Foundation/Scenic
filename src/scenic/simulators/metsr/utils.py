@@ -18,7 +18,9 @@ def scenicHeading(bearing):
 
 def metsrBearing(heading):  # The opposite of scenicHeading
     """Convert a Scenic heading to a METS-R bearing, in degrees clockwise from North."""  # As METS-R expects
-    return -math.degrees(heading)  # Scenic headings are radians counterclockwise from North
+    return -math.degrees(
+        heading
+    )  # Scenic headings are radians counterclockwise from North
 
 
 def frontOffset(obj):

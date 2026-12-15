@@ -16,7 +16,9 @@ class ConstantTrafficFlow(TrafficFlow):
         self.stime = stime if stime is not None else 0
         self.etime = etime if etime is not None else 24 * 60 * 60
         if self.etime <= self.stime:
-            raise ValueError(f"etime must be greater than stime {self.stime, self.etime}.")
+            raise ValueError(
+                f"etime must be greater than stime {self.stime, self.etime}."
+            )
 
         self.vps = self.num_vehs / (self.etime - self.stime)
 

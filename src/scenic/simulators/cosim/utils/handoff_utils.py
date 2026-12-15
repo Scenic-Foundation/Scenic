@@ -13,7 +13,9 @@ CARLA_OWNED_PROJECTION_TOLERANCE = 4.25  # As METSR2 (metsr/routing_utils.py:18)
 
 def lanes_by_index(lane_map):
     """Index METS-R's lanes by road or connector and lane index."""
-    return {(lane.segment, lane.index): lane for lane in lane_map.lanes}  # Every lane once
+    return {
+        (lane.segment, lane.index): lane for lane in lane_map.lanes
+    }  # Every lane once
 
 
 def connector_roads(lane_map):
@@ -76,7 +78,9 @@ def query_metsr_road_from_carla(metadata, lanes, waypoint, location):
     # A long CARLA road split by SUMO: pick the nearest METS-R lane, as METSR2
     point = shapely.geometry.Point(location.x, -location.y)  # In METS-R's coordinates
     nearest = min(  # Distance to the whole lane, not only its start
-        (lanes[candidate] for candidate in candidates if candidate in lanes),  # Known lanes
+        (
+            lanes[candidate] for candidate in candidates if candidate in lanes
+        ),  # Known lanes
         key=lambda lane: lane.centerline.distance(point),  # Nearest centerline
         default=None,  # If METS-R reported none of them
     )
@@ -97,7 +101,9 @@ def is_road_leading_into_connector(connectors, segment, road):
     return segment in connectors and connectors[segment][0] == road  # Its source road
 
 
-def metsr_road_under(carla_map, metadata, lanes, connectors, location, segment):  # Road lookup, in one call
+def metsr_road_under(
+    carla_map, metadata, lanes, connectors, location, segment
+):  # Road lookup, in one call
     """Find the METS-R road under a car driven by CARLA, as METSR2.
 
     Args:
@@ -112,16 +118,24 @@ def metsr_road_under(carla_map, metadata, lanes, connectors, location, segment):
         The ID of the METS-R road, or `None` if that is unclear: in a junction, far from
         CARLA's lanes, on a lane METS-R has no road for, or just entering `segment`.
     """
-    waypoint = query_carla_road_from_location(carla_map, location)  # CARLA's lane, if clear
+    waypoint = query_carla_road_from_location(
+        carla_map, location
+    )  # CARLA's lane, if clear
     if waypoint is None:  # In a junction, or far from a CARLA lane
         return None  # Unclear, as METSR2
-    road = query_metsr_road_from_carla(metadata, lanes, waypoint, location)  # Through the lane mapping
-    if is_road_leading_into_connector(connectors, segment, road):  # Just entered a junction
+    road = query_metsr_road_from_carla(
+        metadata, lanes, waypoint, location
+    )  # Through the lane mapping
+    if is_road_leading_into_connector(
+        connectors, segment, road
+    ):  # Just entered a junction
         return None  # Keep the connector METS-R has
     return road  # A METS-R road, or None if it has none
 
 
-def pose_segment(road, segment, controlled, leaving, is_ego):  # The segment choice, without the simulation
+def pose_segment(
+    road, segment, controlled, leaving, is_ego
+):  # The segment choice, without the simulation
     """Choose the segment to send with the pose of a car driven by CARLA, as METSR2.
 
     Args:
@@ -136,7 +150,9 @@ def pose_segment(road, segment, controlled, leaving, is_ego):  # The segment cho
         or `None` for METS-R to keep the segment it has on record.
     """
     if is_ego:  # The ego is never handed back
-        stays = road in controlled and road not in leaving  # Still co-simulated after this step
+        stays = (
+            road in controlled and road not in leaving
+        )  # Still co-simulated after this step
         return road if stays and road != segment else None  # Only a new road
     if road is not None and road not in controlled:  # Left the region
         return road  # A METS-R road: hands it back, as METSR2
