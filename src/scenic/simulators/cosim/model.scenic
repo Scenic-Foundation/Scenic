@@ -1,4 +1,5 @@
 import pathlib
+param bubble_size = 50  # Before CARLA's model, whose default (None) would win
 from scenic.simulators.carla.model import Vehicle, is2DMode
 
 import scenic.simulators.carla.blueprints as blueprints
@@ -10,7 +11,7 @@ from .utils.scenarios import *
 
 from scenic.simulators.metsr.traffic_flows import *
 
-from scenic.simulators.cosim.simulator import CosimSimulator
+from scenic.simulators.cosim.simulator import CosimSimulator, DrivenBy
 map_town = pathlib.Path(globalParameters.map).stem
 param xml_path = pathlib.Path(globalParameters.xml_map)
 param carla_map = map_town
@@ -20,7 +21,6 @@ param address = "10.0.0.122"
 param carla_port = 2000
 param timestep = 0.1
 param snapToGroundDefault = is2DMode()
-param bubble_size = 50
 param metsr_sim_dir = None
 param run_name = None
 param metsr_viz_port = 8080
@@ -60,9 +60,40 @@ class Car(Vehicle):
     origin: -1
     destination: -1
 
-    def generateTrajectory(self,trajectory):
+    def __init__(self, *args, **kwargs):
+        super().__init__(*args, **kwargs)
+        self.autopilot_request = None  # Last SetAutopilotAction taken: none yet
+        self.target_acceleration = 0  # m/s², sent to METS-R while autopilot is off
+        self.trajectory = None  # Scenic lanes from FollowTrajectory: the car's route
+        self.trajectory_is_active = False  # Whether METS-R has this trajectory yet
+
+    def setAutopilot(self, request):
+        """Keep a SetAutopilotAction, to send to the simulator driving the car."""
+        self.autopilot_request = request
+
+    def setAcceleration(self, acceleration):
+        """Set the acceleration METS-R gives the car while its autopilot is off."""
+        self.target_acceleration = acceleration
+
+    def setTrajectory(self, trajectory):
+        """Set the lanes the car follows, in both simulators."""
         self.trajectory = trajectory
-        self.trajectory_is_active = False
+        self.trajectory_is_active = False  # Sent to METS-R once it drives the car
+
+    def isAutopilotRequested(self):
+        """Get whether the car's last SetAutopilotAction enabled the autopilot."""
+        request = self.autopilot_request
+        return request is not None and request.enabled
+
+    def canTakeActions(self, actions):
+        """Check whether the car can take the given actions at this step.
+
+        While METS-R drives the car, outside the bubble, it can take only co-simulation
+        actions (`CoSimAction`): METS-R cannot steer it, move it or set its lights.
+        """
+        if self.getDrivingSimulator() is DrivenBy.CARLA:
+            return True
+        return all(isinstance(action, CoSimAction) for action in actions)
 
     @property
     def isCar(self):
@@ -78,15 +109,16 @@ class Car(Vehicle):
         for obj in objects:
             if not isinstance(obj, type):
                 continue
-            if obj.carla_actor_flag: # Fitler out vehicles
+            if obj.getDrivingSimulator() is DrivenBy.CARLA: # Fitler out vehicles
                 d = distance from self to obj
                 if 0 < d < minDist:
                     minDist = d
         return minDist
 
-    def setAutoPilot(self, active_autopilot):
-        self.autopilot_action = active_autopilot
-    
+    def getDrivingSimulator(self):
+        """Get the simulator driving this car: `DrivenBy.CARLA` or `DrivenBy.METSR`."""
+        return simulation().getDrivingSimulator(self)
+
 
 class EgoCar(Car):
     """
@@ -129,9 +161,32 @@ behavior DisableAutoPilotThenDrive():
     """
     Disable Auto-pilot then initiate a secondary behavior
     """
-    take SetAutoPilotAction(False)
+    take SetAutopilotAction(False)
     while True:
         do DriveAvoidingCollisions()
+
+behavior AutopilotBehavior(enabled = True, **kwargs):
+    """
+    Use autopilot: CARLA's inside the bubble, with these settings, and METS-R's outside it
+
+    Replaces CARLA's AutopilotBehavior, which takes CARLA's own SetAutopilotAction
+    """
+    take SetAutopilotAction(enabled=enabled, **kwargs)
+
+behavior SetAutoPilotAndWait(trajectory):
+    """
+    Follow the trajectory under autopilot, then wait
+    """
+    take FollowTrajectory(trajectory), SetAutopilotAction(True)
+    while True:
+        wait
+
+behavior DisableAutoPilotThenFollowTrajectory(target_speed, trajectory, turn_speed):
+    """
+    Disable autopilot, then follow the trajectory with Scenic's controllers
+    """
+    take SetAutopilotAction(False)
+    do FollowTrajectoryBehavior(target_speed=target_speed, trajectory=trajectory, turn_speed=turn_speed)
 
 behavior SetAndFollowTrajectoryBehavior(target_speed, turn_speed):
     trajectory = self.trajectory
@@ -160,8 +215,8 @@ behavior CustomBubbleBehavior():
     If the object enters the bubble then it will envoke 
     followLaneBehavior or any general behavior
     """ 
-    eval_func = lambda : self.carla_actor_flag
-    state_map = {False: FollowRandomRoute(), True: DisableAutoPilotThenDrive()}
+    eval_func = lambda : self.getDrivingSimulator()
+    state_map = {DrivenBy.METSR: FollowRandomRoute(), DrivenBy.CARLA: DisableAutoPilotThenDrive()}
     do StateBehavior(state_map, eval_func)
 
 
@@ -174,14 +229,12 @@ behavior FollowSingleTrajectoryBehavior(target_speed = 10, trajectory = None, tu
     :param trajectory: It is a list of sequential lanes to track, from the lane that the vehicle is initially on to the lane it should end up on.
     """
     if trajectory is None:
-        if not hasattr(self, "trajectory"):
-            self.trajectory = None
-            take SetAutoPilotAction(True)
+        take SetAutopilotAction(True)  # Follows METS-R's route in both simulators
         while True:
             do WaitBehavior()
     else:
-        state_map = {False: SetAutoPilotAndWait(trajectory), True: FollowTrajectoryBehavior(target_speed=target_speed,trajectory=trajectory, turn_speed=turn_speed)}
-        state_func = lambda: self.carla_actor_flag
+        state_map = {DrivenBy.METSR: SetAutoPilotAndWait(trajectory), DrivenBy.CARLA: DisableAutoPilotThenFollowTrajectory(target_speed, trajectory, turn_speed)}
+        state_func = lambda: self.getDrivingSimulator()
         while True:
             do StateBehavior(state_map, state_func)
   
@@ -196,7 +249,7 @@ behavior FollowRandomRoute():
           non-moving vehicles from the simulation
     """
     while True:
-        take SetAutoPilotAction(True)
+        take SetAutopilotAction(True, auto_lane_change=True)
 
 
 def currentTOD():

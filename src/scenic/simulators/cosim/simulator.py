@@ -1,3 +1,4 @@
+import enum
 import math
 import os
 import random
@@ -17,6 +18,7 @@ from scenic.core.simulators import (
 from scenic.core.vectors import Orientation, Vector
 from scenic.domains.driving.roads import Intersection, Lane, Road
 from scenic.domains.driving.simulators import DrivingSimulation, DrivingSimulator
+import scenic.simulators.carla.actions as carla_actions
 from scenic.simulators.carla.blueprints import oldBlueprintNames
 import scenic.simulators.carla.utils.utils as utils
 import scenic.simulators.carla.utils.visuals as visuals
@@ -43,6 +45,13 @@ try:
     import carla
 except ImportError as e:
     raise ModuleNotFoundError('CARLA scenarios require the "carla" Python package') from e
+
+
+class DrivenBy(enum.Enum):
+    """The simulator driving a car in a co-simulation."""
+
+    CARLA = enum.auto()  # Inside the bubble
+    METSR = enum.auto()  # Outside the bubble
 
 
 class CosimSimulator(DrivingSimulator):
@@ -555,10 +564,8 @@ class CosimSimulation(DrivingSimulation):
                 self.metsr_client.tick()  # allow obj to enter road if possible
             obj.carla_actor_flag = False
             obj.spawn_guard = 0
-        # Track autopilot behaviors TODO redundant?
         self.metsr_actors.add(obj)  # Every object has a METSR vehicle
-        obj.active_autopilot = False
-        obj.autopilot_action = False
+        obj.active_autopilot = False  # Whether CARLA's autopilot drives it now
         obj.trip_start = 0
 
     def spawn_ego(self, obj: Object) -> None:
@@ -686,6 +693,37 @@ class CosimSimulation(DrivingSimulation):
             properties = self.getMetsrProperties(obj, properties)
         return properties
 
+    def getDrivingSimulator(self, obj: Object) -> DrivenBy:
+        """Get the simulator driving a car at this step.
+
+        Args:
+            obj: A car of this simulation.
+
+        Returns:
+            `DrivenBy.CARLA` if CARLA drives the car, otherwise `DrivenBy.METSR`.
+        """
+        car = obj._dynamicProxy  # The same for a car and for Scenic's stand-in for it
+        if any(car is actor._dynamicProxy for actor in self.carla_actors):
+            return DrivenBy.CARLA
+        return DrivenBy.METSR
+
+    def actionsAreCompatible(self, agent: Object, actions: tuple) -> bool:
+        """Check whether an agent can take the given actions at this step.
+
+        Each action must accept the agent, as in Scenic, and the car must accept the
+        actions: outside the bubble, only co-simulation actions (see `Car.canTakeActions`).
+
+        Args:
+            agent: The agent which wants to take the actions.
+            actions: The actions it wants to take.
+
+        Returns:
+            Whether it can take them. If not, Scenic raises an `InvalidScenarioError`.
+        """
+        if not super().actionsAreCompatible(agent, actions):
+            return False
+        return agent.canTakeActions(actions)
+
     def updateObjects(self) -> None:
         """
         Docstring for updateObjects
@@ -758,10 +796,16 @@ class CosimSimulation(DrivingSimulation):
         self.road_pop_density = {road: 0 for road in self.valid_metsr_roads}
         # (1): Update the high fidelity region based on the ego's new locatin
         _, selection = self._refresh_bubble(self.ego)  # Stored bubble; sets ego.bubble
-        self.freeze_roads(selection.entering)  # METS-R roads new to the bubble
-        vehicle_data = (
-            self._collect_metsr_vehicle_data()
-        )  # Every object, the ego included, in one query
+        frozen = self.freeze_roads(selection.entering)  # METS-R roads new to the bubble
+        if frozen or self.count == 0:  # METS-R's states may have changed
+            vehicle_data = self._collect_metsr_vehicle_data()  # Query every object again
+        else:  # METS-R has not ticked, so updateObjects' states are still current
+            new = [
+                obj for obj in self.objects if obj not in self.obj_data_cache
+            ]  # Created since then
+            vehicle_data = self.obj_data_cache | self._collect_metsr_vehicle_data(
+                new
+            )  # Query only those
         # (2): Spawn objects which METS-R has stopped driving in CARLA
         self.update_bubble_objects(vehicle_data)  # The step's METS-R states
 
@@ -826,31 +870,6 @@ class CosimSimulation(DrivingSimulation):
                     final_df.to_csv(out_file, mode="a", header=False)
 
         self.count += 1
-
-    def initiate_autopilot(self, obj: Object) -> bool:
-        """
-        docstring for initiate_autopilot
-
-        :param obj: Target vehicle to initiate autopilot for
-        :type obj: Vehicle object
-
-        Activates autopilot for a simulation vehicle
-         (i) If the vehicle is in Carla, queries metsr for the target trajectory
-             then converts that to a corresponding set of Carla Waypoints for Carla autopilot
-         (2) If the vehicle is in METSR updates the overwrite flag for manually controlling the vehicle
-        """
-        if obj.carla_actor_flag:
-            obj.carlaActor.set_autopilot(
-                True
-            )  # Set the autopilot with no specific trajectory if none is found?
-            obj.active_autopilot = True
-            obj.autopilot_action = True
-            success = True
-        else:
-            obj.override_autopilot = False
-            success = True
-
-        return success
 
     def synchronize_clients(
         self, leaving: tuple[str], vehicle_data: dict
@@ -1061,14 +1080,14 @@ class CosimSimulation(DrivingSimulation):
                 success = self.createObjectInCarla(obj, update_velocity=True)
                 if success:
                     print(
-                        f"creating Obj: {obj.name} : METS-R properties were: "
+                        f"creating Obj: {obj} : METS-R properties were: "
                         f"{veh_data.position[:2]} with road: {veh_data.segment} "
                         f"at {self.count}"
                     )  # x and y of its front, and its road or connector, in METS-R
                     self.carla_actors.add(obj)  # CARLA drives it from now on
                     self.metsr_actors.discard(obj)  # As before: removed if present
 
-    def freeze_roads(self, keys: list[str]) -> None:
+    def freeze_roads(self, keys: list[str]) -> list[str]:  # The roads handed over
         """
         Docstring for freeze_roads
 
@@ -1087,7 +1106,7 @@ class CosimSimulation(DrivingSimulation):
             key for key in keys if key in self.valid_metsr_roads
         )  # Skip roads not recognized by metsr
         if not requested:  # No METSR road to ask for
-            return  # Nothing to hand over
+            return []  # Nothing to hand over
         print(f"Freezing roads: {requested}")  # As before, now one line per request
         blocked = self.metsr_client.set_cosim_road(
             requested
@@ -1098,6 +1117,7 @@ class CosimSimulation(DrivingSimulation):
             )  # Ends the run
         for key in requested:  # All were handed over
             self.carla_control_roads[key] = True  # Keep track of frozen lanes
+        return requested  # METS-R now reports their cars as co-simulated
 
     def release_roads(self, keys: list[str]) -> None:
         """
@@ -1149,9 +1169,8 @@ class CosimSimulation(DrivingSimulation):
         :type obj: Car
         """
         # Add a check metsr road == matches the cars current
-        if obj.autopilot_action and obj.active_autopilot:
+        if obj.isAutopilotRequested() and obj.active_autopilot:
             obj.active_autopilot = not (_utils.disable_carla_autopilot(obj, self.tm))
-            obj.trajectory = None
         if destroy:
             self.destroy_carla_obj(obj)
         obj.carla_actor_flag = False
@@ -1197,80 +1216,111 @@ class CosimSimulation(DrivingSimulation):
 
         super().destroy()
 
-    def executeActions(self, allActions) -> None:
-        """
-        Docstring for executeActions
+    def executeActions(self, allActions: dict) -> None:
+        """Send the requests of every agent's actions to the simulator driving it.
 
-        Apply control updates which were accumulated while executing the actions
-        Filters out actions for Carla only objects
+        Each action first records its request on its agent, as in Scenic. Then CARLA
+        receives the autopilot changes and controls of the cars it drives, and METS-R
+        receives the accelerations of the cars it drives, in a single request.
 
-        :param allActions: ?
-        TODO: Clean this up and make it more robust -- right now it is generally optimized for the speccific scenario
+        Args:
+            allActions: The actions each agent takes at this step.
         """
-        carla_actions = {}
+        super().executeActions(allActions)
+        accelerations = {}
         for obj in self.agents:
-            carla_actions[obj] = allActions[obj]
-        super().executeActions(carla_actions)
-        for obj in self.agents:
-            if obj.carla_actor_flag:  # Processing CARLA actors
-                if (
-                    not obj.autopilot_action and obj.active_autopilot
-                ):  # Disable autopilot first to enable smooth transitions
-                    obj.active_autopilot = not (
-                        _utils.disable_carla_autopilot(obj, self.tm)
-                    )
-                elif obj.autopilot_action and not obj.active_autopilot:
-                    if not hasattr(obj, "trajectory"):
-                        obj.active_autopilot = self.initiate_autopilot(obj)
-                        obj._control = None  # TODO What does this do?
-                    elif obj.trajectory is None:
-                        obj.trajectory = self.metsr_trajectory_to_carla(obj)
-                        self.tm.set_path(obj.carlaActor, obj.trajectory)
-                        self.initiate_autopilot(obj)
-                    else:
-                        self.tm.set_path(obj.carlaActor, obj.trajectory)
-                        self.initiate_autopilot(obj)
-                else:
-                    ctrl = obj._control
-                    if ctrl is not None:
-                        obj.carlaActor.apply_control(ctrl)
-                        obj._control = None
+            if self.getDrivingSimulator(obj) is DrivenBy.CARLA:
+                self._executeCarlaRequests(obj)
             else:
-                if not obj.autopilot_action:  # Default is autopilot
-                    # TODO: fix the misspelled "target_accleration" below
-                    target_acc = (
-                        obj.target_acceleration
-                        if hasattr(obj, "target_accleration")
-                        else 0
-                    )  # apply, if no action is taken no movement
-                    vehicle_id = self.getMetsrPrivateVehId(obj)  # The car's METS-R ID
-                    self.metsr_client.control_vehicle(vehicle_id, target_acc)  # Private
-                if hasattr(obj, "trajectory"):
-                    if obj.trajectory and not obj.autopilot_action:
-                        if not self.trajectory_is_active:
-                            metsr_trajectory = (
-                                network_utils.generate_metsr_trajectory(  # METS-R route
-                                    self.network_metadata,
-                                    obj.trajectory,  # From the Scenic lanes
-                                )
-                            )
-                            if metsr_trajectory:
-                                vehicle_id = self.getMetsrPrivateVehId(obj)  # METS-R ID
-                                self.metsr_client.update_vehicle_route(
-                                    vehicle_id, metsr_trajectory
-                                )  # Private car, as the client only handles those
-                                self.trajectory_is_active = True
+                self._executeMetsrRequests(obj, accelerations)
+        if accelerations:  # METS-R rejects requests which have no records
+            self.metsr_client.control_vehicle(
+                list(accelerations), list(accelerations.values())
+            )
 
-    def metsr_trajectory_to_carla(self, obj: object) -> list[Lane]:
+    def _executeCarlaRequests(self, obj: Object) -> None:
+        """Send CARLA the autopilot change or the controls a car it drives requested.
+
+        Args:
+            obj: A car which CARLA drives.
         """
-        docstring for metsr_tractory_to_carla
+        requested = obj.isAutopilotRequested()
+        if obj.active_autopilot and not requested:  # Turn off first, for a smooth change
+            obj.active_autopilot = not (_utils.disable_carla_autopilot(obj, self.tm))
+        elif requested and not obj.active_autopilot:
+            self._enableCarlaAutopilot(obj)
+            obj._control = None  # Drop this step's controls
+        else:
+            ctrl = obj._control
+            if ctrl is not None:
+                obj.carlaActor.apply_control(ctrl)
+                obj._control = None
 
-        :param obj: Target object to generate trajectory for
-        :typ obj: Object
+    def _enableCarlaAutopilot(self, obj: Object) -> None:
+        """Turn on CARLA's autopilot for a car, with its last SetAutopilotAction's settings.
 
-        Convert proposed METS-R trajectory to a sequence of equivalent Lane's
+        Traffic manager settings given while METS-R drove the car take effect here.
+
+        Args:
+            obj: A car which CARLA drives and whose last SetAutopilotAction enabled it.
         """
-        # The roads chosen when the car was created in METS-R.
+        request = obj.autopilot_request
+        if request.path is None:
+            self.tm.set_path(obj.carlaActor, self.getCarlaPath(obj))
+        carla_actions.SetAutopilotAction.applyTo(request, obj, self)
+        obj.active_autopilot = True
+
+    def _executeMetsrRequests(self, obj: Object, accelerations: dict) -> None:
+        """Send the trajectory, and collect the acceleration, of a car METS-R drives.
+
+        Args:
+            obj: A car which METS-R drives.
+            accelerations: METS-R ID and acceleration of each car to control, to update.
+        """
+        vehicle_id = self.getMetsrPrivateVehId(obj)
+        if obj.trajectory and not obj.trajectory_is_active:
+            metsr_trajectory = network_utils.generate_metsr_trajectory(
+                self.network_metadata, self._getRemainingLanes(obj)
+            )
+            if metsr_trajectory:
+                self.metsr_client.update_vehicle_route(vehicle_id, metsr_trajectory)
+                obj.trajectory_is_active = True  # Sent once per trajectory
+        if not obj.isAutopilotRequested():
+            accelerations[vehicle_id] = obj.target_acceleration
+
+    def _getRemainingLanes(self, obj: Object) -> list[Lane]:
+        """Get the lanes of a car's trajectory which it has not passed yet.
+
+        Args:
+            obj: A car which has a trajectory.
+
+        Returns:
+            The lanes from the one the car is on, or all of them if it is on none.
+        """
+        lanes = obj.trajectory
+        start = next(
+            (i for i, lane in enumerate(lanes) if lane.containsPoint(obj.position)),
+            0,  # On none of them: keep the whole trajectory
+        )
+        return lanes[start:]
+
+    def getCarlaPath(self, obj: Object) -> list[carla.Location]:
+        """Get the path CARLA's autopilot follows for a car.
+
+        Queries METS-R for the end of the car's route if the car has no trajectory.
+
+        Args:
+            obj: A car which CARLA drives.
+
+        Returns:
+            The end of each lane of the car's trajectory from the one it is on, if it has
+            a trajectory; otherwise points along the route METS-R chose for it.
+        """
+        if obj.trajectory:
+            return [
+                utils.scenicToCarlaLocation(lane.centerline[-1])
+                for lane in self._getRemainingLanes(obj)
+            ]
         return self.generate_carla_trajectory(route=obj.route, obj=obj)
 
     def generate_carla_trajectory(self, route: list[str], obj: Object) -> list[Lane]:

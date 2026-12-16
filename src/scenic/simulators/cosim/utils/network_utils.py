@@ -303,7 +303,8 @@ def generate_metsr_trajectory(metadata, trajectory):
             print(
                 f"Skipped non existing mapping for laneSection: {lane.road.id}_{lane.id}"  # Warn
             )
-    return roads  # METS-R route
+    # METS-R finds the way through intersections, and rejects routes which include them.
+    return [road for road in roads if not road.startswith(":")]  # SUMO's junction IDs
 
 
 def repair_mapping(metadata, road_ids, bubble_road_ids, scenic_roads_by_id):

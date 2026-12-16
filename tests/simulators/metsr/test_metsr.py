@@ -290,7 +290,7 @@ def test_native_vehicle(client, simulator):
     startOn(client, simulator, road, after.segment)  # Halfway along the road
     pose = poseOn(simulator, after, 0.5, after.segment)  # On a road which METS-R controls
     assert client.teleport_cosim_vehicle([pose]) == [True]  # Handed back to METS-R
-    client.control_vehicle(0, 1)  # METS-R accepts accelerations for vehicles it drives
+    client.control_vehicle([0], [1])  # METS-R accepts accelerations for cars it drives
     pose = poseOn(simulator, after, 0.75)  # No segment, so not a handback
     with pytest.raises(METSRError, match="could not update vehicles"):
         client.teleport_cosim_vehicle([pose])  # METS-R drives it, so the pose is rejected

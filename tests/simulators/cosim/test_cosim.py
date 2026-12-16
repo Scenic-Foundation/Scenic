@@ -33,8 +33,8 @@ EGO_START = "(155.06, -43.91), facing 0 deg"
 # On the same road, about 26 m behind the ego: inside its bubble.
 NEAR_START = "(155.1, -70), facing 0 deg"
 
-# On a road about 170 m from the ego: outside its bubble.
-FAR_START = "(74.22, -191.44), facing 90 deg"
+# On a road about 240 m from the ego, heading away from it: outside its bubble.
+FAR_START = "(-78.64, -87.98), facing 90 deg"
 
 
 def isCarlaReachable(port: int) -> bool:
@@ -110,7 +110,7 @@ behavior DriveWithThrottle():
 
 ego = new EgoCar at {EGO_START}, with behavior DriveWithThrottle
 record ego.speed as CarSpeed
-terminate after 10 steps
+terminate after 40 steps
 """
     )
     speeds = simulation.result.records["CarSpeed"]
@@ -130,11 +130,11 @@ behavior Brake():
 
 behavior DriveThenBrake():
     do DriveWithThrottle() for 4 steps
-    do Brake() for 12 steps
+    do Brake() for 36 steps
 
 ego = new EgoCar at {EGO_START}, with behavior DriveThenBrake
 record final ego.speed as CarSpeed
-terminate after 16 steps
+terminate after 40 steps
 """
     )
     assert simulation.result.records["CarSpeed"] == pytest.approx(0.0, abs=1e-1)
@@ -150,7 +150,7 @@ behavior TurnRight():
 ego = new EgoCar at {EGO_START}, with behavior TurnRight
 record initial ego.heading as InitialHeading
 record final ego.heading as FinalHeading
-terminate after 6 steps
+terminate after 40 steps
 """
     )
     records = simulation.result.records
@@ -198,10 +198,6 @@ terminate after 60 steps
     assert records["InitialPosition"].distanceTo(records["FinalPosition"]) > 2
 
 
-@pytest.mark.xfail(
-    reason="steering is not yet rejected while METS-R drives a car (action refactor)",
-    strict=True,
-)
 def test_steering_outside_bubble(simulate: Callable[..., Simulation]) -> None:
     """Steering a car which METS-R drives should be an invalid action."""
     with pytest.raises(InvalidScenarioError, match="incompatible action"):
@@ -216,3 +212,46 @@ new NPCCar at {FAR_START}, with behavior DriveWithThrottle
 terminate after 3 steps
 """
         )
+
+
+def test_trajectory_leaving_bubble(simulate: Callable[..., Simulation]) -> None:
+    """METS-R should take the rest of a trajectory given to a car inside the bubble."""
+    simulation = simulate(
+        f"""
+from scenic.domains.driving.model import network
+
+def follow(lane, *roads):
+    lanes = [lane]
+    for road in roads:
+        turns = [m for m in lanes[-1].maneuvers if m.endLane.road.id == road]
+        lanes += [turns[0].connectingLane, turns[0].endLane]
+    return lanes
+
+# Roads 20 and 48 are inside the bubble; roads 39 and 0 are outside it.
+route = follow(network.laneAt(155.06 @ -43.91), 48, 39, 0)
+
+behavior FollowRouteOnceInside():
+    while self.getDrivingSimulator() is not DrivenBy.CARLA:
+        wait
+    take FollowTrajectory(route), SetAutopilotAction(True, ignore_lights_percentage=100)
+    while True:
+        wait
+
+behavior Stay():
+    while True:
+        take SetBrakeAction(1)
+
+ego = new EgoCar at {EGO_START}, with behavior Stay
+start = route[2].centerline.start.position  # On road 48, so it has passed road 20
+npc = new NPCCar at start offset along route[2].orientation by 0 @ 8,
+    with behavior FollowRouteOnceInside
+record npc.getDrivingSimulator().name as DrivenBy
+record final npc.trajectory_is_active as InMetsr
+terminate after 400 steps
+"""
+    )
+    records = simulation.result.records
+    drivers = [driver for _, driver in records["DrivenBy"]]
+    assert "CARLA" in drivers  # It entered the bubble
+    assert drivers[-1] == "METSR"  # It left the bubble
+    assert records["InMetsr"]  # METS-R accepted the route, or the run would have failed

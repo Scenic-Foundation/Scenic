@@ -327,17 +327,15 @@ class METSRClient:
         self._control_vehicles("reachDest", "end the trips of", id, records)  # Or raise
 
     def control_vehicle(self, vehID, acc):
-        """Set the acceleration of a private vehicle for the next tick, in m/s².
+        """Set the accelerations of private vehicles for the next tick, in m/s².
 
         This overrides METS-R's car-following model for that tick.
         """
-        self._control(
-            "controlVeh",  # Takes effect between this tick and the next
-            f"set the acceleration of vehicle {vehID}",  # Completes the error message
-            vehicleId=vehID,  # Vehicle created by this client
-            isPrivate=True,  # Scenic creates only private vehicles
-            acceleration=acc,  # Meters per second squared
-        )
+        records = [
+            dict(vehicleId=vehicle, isPrivate=True, acceleration=value)
+            for vehicle, value in zip(vehID, acc)
+        ]
+        self._control_vehicles("controlVeh", "set the acceleration of", vehID, records)
 
     @staticmethod
     def _parse_vehicle(record):
