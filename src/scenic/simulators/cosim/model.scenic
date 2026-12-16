@@ -229,7 +229,8 @@ behavior FollowSingleTrajectoryBehavior(target_speed = 10, trajectory = None, tu
     :param trajectory: It is a list of sequential lanes to track, from the lane that the vehicle is initially on to the lane it should end up on.
     """
     if trajectory is None:
-        take SetAutopilotAction(True)  # Follows METS-R's route in both simulators
+        # Follows METS-R's route in both simulators
+        take SetAutopilotAction(True, auto_lane_change=True)
         while True:
             do WaitBehavior()
     else:
