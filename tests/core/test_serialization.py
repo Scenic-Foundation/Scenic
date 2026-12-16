@@ -7,8 +7,6 @@ For pickling, see ``test_pickle.py`` and many other tests marked with
 import io
 import math
 import random
-import subprocess
-import sys
 
 import numpy
 import pytest
@@ -16,6 +14,7 @@ import pytest
 from scenic.core.serialization import SerializationError, Serializer, deterministicHash
 from scenic.core.simulators import DivergenceError, DummySimulator
 from tests.utils import (
+    OrientationSimulator,
     areEquivalent,
     compileScenic,
     getEgoActionsFrom,
@@ -46,18 +45,18 @@ def skeleton(scene):
     return {"objects": objs, "params": scene.params}
 
 
-def assertSceneEquivalence(scene1, scene2, ignoreDynamics=False, ignoreConstProps=False):
+def assertSceneEquivalence(scene1, scene2, ignoreScenario=False):
     assert skeleton(scene1) == skeleton(scene2)
     # Samples may not be equivalent since we only serialize random values which actually
     # get used in the scene; so need to delete them before checking equivalence.
     del scene1.sample, scene2.sample
-    if ignoreDynamics:
+    if ignoreScenario:
+        del scene1.scenario, scene2.scenario
         del scene1.dynamicScenario, scene2.dynamicScenario
     for obj in scene1.objects + scene2.objects:
         del obj._sampleParent
-        if ignoreConstProps:
+        if ignoreScenario:
             del obj._constProps
-        if ignoreDynamics:
             del obj._parentScenario
     assert areEquivalent(scene1, scene2)
 
@@ -72,7 +71,11 @@ class TestExportToScenicCode:
         scene1.dumpAsScenicCode(stream)
         code = stream.getvalue()
         scene2 = sampleSceneFrom(code)
-        assertSceneEquivalence(scene1, scene2, ignoreDynamics=True, ignoreConstProps=True)
+        assertSceneEquivalence(
+            scene1,
+            scene2,
+            ignoreScenario=True,
+        )
 
 
 # Serializing scenes and simulations given a compiled scenario
@@ -454,6 +457,39 @@ class TestSimulationReplay:
         sim = DummySimulator(drift=1.001)
         with pytest.raises(DivergenceError):
             sim.replay(scene, replay, maxSteps=5, divergenceTolerance=0.004)
+
+    def test_divergence_scalar(self):
+        sim = DummySimulator().simulate(sampleSceneFrom("ego = new Object"), maxSteps=1)
+        sim.divergenceTolerance = 0.1
+        for actual in (0.95, 1.05):
+            assert not sim.valuesHaveDiverged(None, "speed", 1, actual)
+        for actual in (0.5, 1.5):
+            assert sim.valuesHaveDiverged(None, "speed", 1, actual)
+
+    def orientationDivergenceHelper(self, spin, maxSteps=1):
+        scene = sampleSceneFrom("ego = new Object")
+        sim = OrientationSimulator(spin=spin).simulate(
+            scene, maxSteps=maxSteps, maxIterations=1, enableDivergenceCheck=True
+        )
+        return scene, sim.getReplay()
+
+    def test_divergence_orientation(self):
+        scene, replay = self.orientationDivergenceHelper(spin=0.1)
+        sim = OrientationSimulator(spin=0.2)
+        with pytest.raises(DivergenceError):
+            sim.replay(scene, replay, maxSteps=1)
+
+    def test_divergence_orientation_none(self):
+        scene, replay = self.orientationDivergenceHelper(spin=0.1)
+        OrientationSimulator(spin=0.1).replay(scene, replay, maxSteps=1)
+
+    def test_divergence_orientation_tolerance(self):
+        scene, replay = self.orientationDivergenceHelper(spin=0.1)
+        sim = OrientationSimulator(spin=0.105)
+        # The orientations differ by an angle of 0.005 radians.
+        sim.replay(scene, replay, maxSteps=1, divergenceTolerance=0.006)
+        with pytest.raises(DivergenceError):
+            sim.replay(scene, replay, maxSteps=1, divergenceTolerance=0.004)
 
     def test_divergence_continue(self):
         scene = sampleSceneFrom(
