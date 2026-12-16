@@ -1925,10 +1925,12 @@ class Network:
         single line spanning those lanes. A stop sign is a red octagon and an
         all-way stop uses the same sign, both on that line. A yield is a
         downward triangle. A traffic light is a box with red, yellow, and
-        green circles, drawn perpendicular to the stop line. By default the
-        head sits on the stop line; pass ``signalPosition="pole"`` to put it
-        at the signal's physical ``s``/``t`` instead. A letter names the
-        maneuvers that head controls
+        green circles, drawn perpendicular to the stop line. A head is drawn
+        on a lane only when that light controls a maneuver from the lane, so a
+        device copied onto the same junction contact is not repeated there.
+        By default the head sits on the stop line; pass
+        ``signalPosition="pole"`` to put it at the signal's physical ``s``/``t``
+        instead. A letter names the maneuvers that head controls
         on the lane it is drawn for: L left, S straight, R right, U u-turn.
         Marks that share a point are stepped sideways so each one stays visible.
         """
@@ -1956,6 +1958,13 @@ class Network:
                     or signal.isTrafficLight
                 ):
                     continue
+                label = ""
+                if signal.isTrafficLight:
+                    label = _maneuverMark(signal, lane)
+                    # A copied device with no maneuver on this lane would
+                    # otherwise be painted once per arriving lane.
+                    if not label:
+                        continue
                 local_s = min(max(entry.localS, 0.0), length)
                 center = lane.centerline.pointAlongBy(local_s)
                 left = lane.leftEdge.project(center)
@@ -1963,21 +1972,13 @@ class Network:
                 halt_segments.setdefault(
                     (lane.road.uid, round(entry.roadS, 2)), []
                 ).append((left, right))
-                label = ""
                 if signal.isTrafficLight:
-                    label = _maneuverMark(signal, lane)
-                    # A light with known maneuvers is drawn only on those lanes.
-                    if signal.controlledManeuvers and not label:
-                        continue
-                    if label:
-                        key = (
-                            signal.openDriveID,
-                            lane.road.uid,
-                            round(entry.roadS, 2),
-                            lane.uid,
-                        )
-                    else:
-                        key = (signal.openDriveID, lane.road.uid, round(entry.roadS, 2))
+                    key = (
+                        signal.openDriveID,
+                        lane.road.uid,
+                        round(entry.roadS, 2),
+                        lane.uid,
+                    )
                     if signalPosition == "pole" and signal.s is not None:
                         anchor = _pointOnRoad(lane.road, signal.s, signal.t or 0.0)
                     else:

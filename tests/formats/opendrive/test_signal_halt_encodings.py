@@ -9,7 +9,7 @@ from pathlib import Path
 import pytest
 
 from scenic.core.vectors import Vector
-from scenic.domains.driving.roads import Network, SignalTag
+from scenic.domains.driving.roads import Network, Signal, SignalPlacement, SignalTag
 
 # Shared two-way section: +1 travels −s, −1 travels +s.
 _TWOWAY_LANES = """\
@@ -881,6 +881,58 @@ def test_traffic_light_defaults_to_the_stop_line(tmp_path):
 
     with pytest.raises(ValueError, match="signalPosition"):
         network.show(signalPosition="middle")
+
+
+def test_light_without_a_maneuver_is_not_drawn_on_the_lane(tmp_path):
+    """A device copied onto the contact, with no maneuver, is not a second head."""
+    import matplotlib
+
+    matplotlib.use("Agg", force=True)
+    import matplotlib.pyplot as plt
+
+    xml = MAP_CARLA_TWOWAY.replace(
+        """      </laneSection>
+    </lanes>
+  </road>
+  <junction name="J" id="100">
+""",
+        """      </laneSection>
+    </lanes>
+    <signals>
+      <signalReference s="1.0" t="0.0" id="362" orientation="+">
+        <validity fromLane="-1" toLane="-1"/>
+      </signalReference>
+    </signals>
+  </road>
+  <junction name="J" id="100">
+""",
+    )
+    network = load_network(tmp_path, xml)
+    west = road_by_id(network, 1)
+    lane = lanes_by_id(west)[-1]
+    real = next(entry for entry in lane._signalEntries if entry.signal.isTrafficLight)
+    extra = Signal(
+        uid="signal999",
+        openDriveID="999",
+        country=real.signal._country,
+        type=real.signal.type,
+        tags=real.signal.tags,
+        s=real.signal.s,
+        t=real.signal.t,
+        orientation=real.signal.orientation,
+        stoppingS=real.signal.stoppingS,
+        road=west,
+    )
+    lane._signalEntries = lane._signalEntries + (
+        SignalPlacement(real.localS, extra, real.roadS, real.roadT),
+    )
+    plt.figure()
+    network.show()
+    ax = plt.gca()
+    assert [text.get_text() for text in ax.texts] == ["S"]
+    heads = [patch for patch in ax.patches if type(patch).__name__ == "Rectangle"]
+    assert len(heads) == 1
+    plt.close()
 
 
 def test_sampled_curve_does_not_put_the_halt_on_the_exit_lanes(tmp_path):
