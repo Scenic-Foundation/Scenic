@@ -242,6 +242,16 @@ class METSRClient:
         states = {record["vehicleId"]: self._parse_vehicle(record) for record in records}
         return [states[vehicle] for vehicle in id]
 
+    def query_boundary_vehicle(self, boundary_dist):
+        """Get the IDs of private vehicles METS-R drives just past the co-simulated region.
+
+        These are on roads METS-R controls which start at the end of a co-simulated connector,
+        with their fronts less than ``boundary_dist`` meters from the start of their lane.
+        """
+        reply = self._request("boundaryVehicle", boundaryDist=boundary_dist)  # Or raise
+        records = reply["data"]  # One per car; empty if there are none
+        return [r["vehicleId"] for r in records if r["isPrivate"]]  # No taxis or buses
+
     def set_cosim_road(self, id):
         """Hand roads over to the co-simulator, along with the connectors touching them.
 
