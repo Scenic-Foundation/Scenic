@@ -35,6 +35,7 @@ from scenic.simulators.metsr.utils import (  # metsrBearing added
     LaneMap,
     frontOffset,
     metsrBearing,
+    metsrToScenic,
     scenicToMETSR,
 )
 from scenic.syntax.veneer import verbosePrint
@@ -52,6 +53,15 @@ class DrivenBy(enum.Enum):
 
     CARLA = enum.auto()  # Inside the bubble
     METSR = enum.auto()  # Outside the bubble
+
+
+def roadLevelFrontOffset(obj: Object) -> Vector:
+    """Get the offset from a car's dynamic position to the point METS-R uses.
+
+    During a simulation, the position is the car's center in x and y, at road level as in
+    the CARLA interface. METS-R uses the middle of its front, also at road level.
+    """
+    return Vector(0, obj.length / 2, 0)
 
 
 class CosimSimulator(DrivingSimulator):
@@ -206,6 +216,8 @@ class CosimSimulator(DrivingSimulator):
 
 
 class CosimSimulation(DrivingSimulation):
+    providesOrientation = True
+
     def __init__(
         self,
         scene,
@@ -292,9 +304,6 @@ class CosimSimulation(DrivingSimulation):
         verbosePrint(f"Initializing METS-R visualization server")
 
         self.valid_metsr_roads = self.lane_map.roads  # IDs of METS-R's roads
-        self.metsr_lanes = handoff_utils.lanes_by_index(
-            self.lane_map
-        )  # METS-R's lanes by index
         self.metsr_connectors = handoff_utils.connector_roads(
             self.lane_map
         )  # Ends of its connectors
@@ -620,8 +629,7 @@ class CosimSimulation(DrivingSimulation):
         speed = math.hypot(*velocity)
         angularSpeed = utils.carlaToScenicAngularSpeed(currAngVel)
         angularVelocity = utils.carlaToScenicAngularVel(currAngVel)
-        globalOrientation = utils.carlaToScenicOrientation(currRot)
-        yaw, pitch, roll = obj.parentOrientation.localAnglesFor(globalOrientation)
+        orientation = utils.carlaToScenicOrientation(currRot)
         elevation = utils.carlaToScenicElevation(currLoc)
 
         values = dict(
@@ -630,9 +638,7 @@ class CosimSimulation(DrivingSimulation):
             speed=speed,
             angularSpeed=angularSpeed,
             angularVelocity=angularVelocity,
-            yaw=yaw,
-            pitch=pitch,
-            roll=roll,
+            orientation=orientation,
             elevation=elevation,
         )
         return values
@@ -650,12 +656,12 @@ class CosimSimulation(DrivingSimulation):
         """
         state = self.obj_data_cache[obj]  # METS-R's `VehicleState` of the car
         x, y, z = state.position  # Front of the car, in METS-R
-        position = Vector(x, y, z if z is not None else 0)  # Road level if z is unknown
+        front = Vector(x, y, z if z is not None else 0)  # Road level if z is unknown
         speed = state.speed  # Meters per second
         bearing = math.radians(-state.bearing)  # As a Scenic heading
-        globalOrientation = Orientation.fromEuler(bearing, 0, 0)
-        yaw, pitch, roll = obj.parentOrientation.localAnglesFor(globalOrientation)
-        velocity = Vector(0, speed, 0).rotatedBy(yaw)
+        position = metsrToScenic(front, bearing, roadLevelFrontOffset(obj))  # Its center
+        orientation = Orientation._fromHeading(bearing)
+        velocity = Vector(0, speed, 0).rotatedBy(bearing)
         angularSpeed = 0
         angularVelocity = Vector(0, 0, 0)
 
@@ -665,9 +671,7 @@ class CosimSimulation(DrivingSimulation):
             speed=speed,
             angularSpeed=angularSpeed,
             angularVelocity=angularVelocity,
-            yaw=yaw,
-            pitch=pitch,
-            roll=roll,
+            orientation=orientation,
             elevation=position.z,
         )
         return values
@@ -811,16 +815,16 @@ class CosimSimulation(DrivingSimulation):
 
         # (3): Tick both clients and synchronize states
         self.tick_carla()
+        self.tick_metsr()  # Before the poses, so a car handed back is moved only once
         segments = self.synchronize_clients(
-            selection.leaving, vehicle_data
-        )  # Same states: METS-R has not ticked
+            vehicle_data
+        )  # Still current for these cars: METS-R's tick does not move them
         released = (
             handoff_utils.releasable_roads(  # Old roads no car driven by CARLA is on
                 selection.leaving, segments, self.metsr_connectors
             )
         )
         self.release_roads(released)  # Only after the poses, as METS-R requires
-        self.tick_metsr()
 
         if self.render:
             self.cameraManager.render(self.display)
@@ -871,27 +875,23 @@ class CosimSimulation(DrivingSimulation):
 
         self.count += 1
 
-    def synchronize_clients(
-        self, leaving: tuple[str], vehicle_data: dict
-    ) -> dict[Object, str]:
+    def synchronize_clients(self, vehicle_data: dict) -> dict[Object, str]:
         """
         Docstring for synchronize_clients
 
-        :param leaving: RoadIDs for METSR indexed roads which leave the cosimulation region this step
-        :type leaving: tuple[str]
         :param vehicle_data: METSR's state of each object, queried this step before METSR ticks
         :type vehicle_data: dict[Object, VehicleState]
 
-        Updates all CoSimulated object states in the METSR simulator, as METSR2:
-            (1) A pose carries a segment only to hand an NPC leaving the region back to METSR,
-                or to move the ego onto a new road which stays in the region
+        Updates all CoSimulated object states in the METSR simulator:
+            (1) A pose carries the cosimulated road or connector the vehicle is on, so METSR's record
+                follows it, or a METSR road to hand an NPC leaving the region back
             (2) Without a segment, METSR keeps the vehicle on the road or connector it has on record
             (3) Vehicles reaching their destination complete their route
 
         Returns the road or connector METSR has each vehicle still in CARLA on
         """
         updates, segments = self._build_cosim_poses(
-            leaving, vehicle_data
+            vehicle_data
         )  # Poses, and segments of cars still spawning
         segments.update(
             self._apply_cosim_poses(updates, vehicle_data)
@@ -906,14 +906,10 @@ class CosimSimulation(DrivingSimulation):
                 del segments[obj]  # No longer holds its road
         return segments  # For releasing roads
 
-    def _build_cosim_poses(
-        self, leaving: tuple[str], vehicle_data: dict
-    ) -> tuple[list, dict]:
+    def _build_cosim_poses(self, vehicle_data: dict) -> tuple[list, dict]:
         """
         Docstring for _build_cosim_poses
 
-        :param leaving: RoadIDs for METSR indexed roads which leave the cosimulation region this step
-        :type leaving: tuple[str]
         :param vehicle_data: METSR's state of each object, queried this step before METSR ticks
         :type vehicle_data: dict[Object, VehicleState]
 
@@ -921,9 +917,9 @@ class CosimSimulation(DrivingSimulation):
             (1) Vehicles CARLA has removed, likely in a deadlock, leave the bubble
             (2) Vehicles CARLA is still spawning get no pose and keep the segment METSR has
 
-        Returns the (vehicle, pose) of each vehicle to update, and the segment of each vehicle still spawning
+        Returns the (vehicle, pose, handback) of each vehicle to update, and the segment of each vehicle still spawning
         """
-        updates = []  # (vehicle, pose) of each vehicle to update, in order
+        updates = []  # (vehicle, pose, handback) of each vehicle to update, in order
         spawning = {}  # Segment METSR has each vehicle still spawning in CARLA on
         for obj in list(self.carla_actors):  # Removed vehicles leave self.carla_actors
             try:  # TODO clean up all this special handling as some of these cases are unneccesary
@@ -955,41 +951,39 @@ class CosimSimulation(DrivingSimulation):
             )  # Its own heading, not its lane's
             position = utils.carlaToScenicPosition(location)  # Its center, in Scenic
             velocity = obj.carlaActor.get_velocity()  # Meters per second
-            road = (
-                handoff_utils.metsr_road_under(  # METSR road under the vehicle, if clear
-                    self.map,
-                    self.network_metadata,
-                    self.metsr_lanes,
-                    self.metsr_connectors,
-                    location,
-                    recorded,
-                )
+            # The point METS-R uses as the vehicle's position, so both agree on its road
+            front = scenicToMETSR(position, heading, roadLevelFrontOffset(obj))
+            lane = handoff_utils.metsr_lane_under(  # METSR lane under its front, if any
+                self.lane_map,  # METSR's own lanes, not CARLA's
+                self.metsr_connectors,
+                front,
+                heading,
+                recorded,
             )  # End of the lookup
-            segment = (
-                handoff_utils.pose_segment(  # None, a new ego road, or a handback road
-                    road, recorded, self.carla_control_roads, leaving, obj is self.ego
-                )
-            )  # End of the choice
+            lane = handoff_utils.pose_lane(
+                lane, self.carla_control_roads, obj is self.ego
+            )  # Its cosimulated lane, a handback lane, or None; METSR picks its own lane
+            handback = lane is not None and not handoff_utils.is_cosimulated(
+                lane, self.carla_control_roads
+            )  # Whether METSR drives the vehicle after this pose
             pose = CoSimPose(  # The client's pose record
                 id=self.getMetsrPrivateVehId(obj),  # The vehicle's METSR ID
-                position=tuple(
-                    scenicToMETSR(position, heading, frontOffset(obj))
-                ),  # Middle of its front
+                position=tuple(front),  # Middle of its front
                 bearing=metsrBearing(heading),  # Degrees clockwise from North
                 speed=math.hypot(
                     velocity.x, velocity.y, velocity.z
                 ),  # Its speed in CARLA
-                segment=segment,  # As chosen above
+                segment=lane.segment if lane is not None else None,  # As chosen above
             )  # End of the pose
-            updates.append((obj, pose))  # Kept together for METSR's answer
+            updates.append((obj, pose, handback))  # Kept together for METSR's answer
         return updates, spawning  # For _apply_cosim_poses, and the held roads
 
     def _apply_cosim_poses(self, updates: list, vehicle_data: dict) -> dict[Object, str]:
         """
         Docstring for _apply_cosim_poses
 
-        :param updates: (vehicle, pose) of each vehicle to update, from _build_cosim_poses
-        :type updates: list[tuple[Object, CoSimPose]]
+        :param updates: (vehicle, pose, handback) of each vehicle to update, from _build_cosim_poses
+        :type updates: list[tuple[Object, CoSimPose, bool]]
         :param vehicle_data: METSR's state of each object, queried this step before METSR ticks
         :type vehicle_data: dict[Object, VehicleState]
 
@@ -1002,15 +996,12 @@ class CosimSimulation(DrivingSimulation):
         """
         segments = {}  # Road or connector METSR has each vehicle kept in CARLA on
         released = self.metsr_client.teleport_cosim_vehicle(
-            [pose for _, pose in updates]
+            [pose for _, pose, _ in updates]
         )  # All poses in one request
-        for (obj, pose), was_released in zip(
+        for (obj, pose, handback), was_released in zip(
             updates, released
         ):  # METSR's answer for each vehicle
             veh_data = vehicle_data[obj]  # Its METSR state, before this update
-            handback = (
-                pose.segment is not None and obj is not self.ego
-            )  # Only NPCs are handed back
             if (
                 was_released != handback
             ):  # METSR must confirm exactly the handbacks, as METSR2
@@ -1135,6 +1126,7 @@ class CosimSimulation(DrivingSimulation):
         requested = sorted(
             key for key in keys if key in self.valid_metsr_roads
         )  # Skip roads not recognized by metsr
+        print(f"Freezing roads: {requested}")  # As before, now one line per request
         if not requested:  # No METSR road to ask for
             return  # Nothing to give back
         blocked = self.metsr_client.release_cosim_road(
