@@ -58,6 +58,8 @@ class METSRSimulation(Simulation):
     # How many times to try creating a vehicle if METS-R picks unusable origin roads.
     MAX_TRIP_ATTEMPTS = 20
 
+    providesOrientation = True
+
     def __init__(self, scene, client, lane_map, ticks_per_step, **kwargs):
         self.client = client
         self.lane_map = lane_map
@@ -141,17 +143,13 @@ class METSRSimulation(Simulation):
         position = metsrToScenic(
             Vector(*state.position), heading, self.front_offsets[obj]
         )
-        orientation = Orientation.fromEuler(heading, 0, 0)
-        yaw, pitch, roll = obj.parentOrientation.localAnglesFor(orientation)
         return dict(
             position=position,
             velocity=Vector(0, speed, 0).rotatedBy(heading),
             speed=speed,
             angularSpeed=0,
             angularVelocity=Vector(0, 0, 0),
-            yaw=yaw,
-            pitch=pitch,
-            roll=roll,
+            orientation=Orientation._fromHeading(heading),
         )
 
 
