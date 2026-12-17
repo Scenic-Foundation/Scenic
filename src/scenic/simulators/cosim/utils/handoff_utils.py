@@ -87,6 +87,28 @@ def pose_lane(lane, controlled, is_ego):
     return lane  # An NPC on one of METS-R's roads: hands it back
 
 
+def getBoundaryCars(ids, vehicle_ids, carla_cars):
+    """Select the cars to show in CARLA as obstacles near the exits of the bubble.
+
+    Args:
+        ids: METS-R IDs of the cars it drives there, from `query_boundary_vehicle`.
+        vehicle_ids: METS-R ID of each car.
+        carla_cars: Cars driven by CARLA, which must not be given a second actor.
+    """
+    ids = set(ids)  # Each car once, even if METS-R repeats it
+    return [car for car, i in vehicle_ids.items() if i in ids and car not in carla_cars]
+
+
+def getRestingHeight(half_height, box_center):
+    """Get how far above the road a CARLA actor's origin is when its wheels touch it.
+
+    Args:
+        half_height: Half the height of the actor's bounding box.
+        box_center: Height of the center of the box above the actor's origin.
+    """
+    return half_height - box_center  # How far the bottom of the box is below the origin
+
+
 def releasable_roads(leaving, segments, connectors):
     """Select the roads leaving the bubble which no car driven by CARLA is on.
 
