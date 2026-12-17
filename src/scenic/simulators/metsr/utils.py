@@ -143,8 +143,9 @@ class LaneMap:
     def laneAt(self, position, heading):
         """Find the `METSRLane` at a position, or `None` if there is no lane near it.
 
-        If there are several, as in intersections or when one road passes over another, pick
-        that whose direction is closest to the given heading.
+        Where one lane ends and another starts, pick the one starting. If there are still
+        several, as in intersections or when one road passes over another, pick that whose
+        direction is closest to the given heading.
         """
         point = shapely.geometry.Point(position.x, position.y)
 
@@ -152,9 +153,13 @@ class LaneMap:
             distance = lane.centerline.distance(point)
             if distance > self.LANE_RADIUS:
                 return (1, distance)
-            error = normalizeAngle(self.headingAt(lane, position) - heading)
+            # Whether the position is at or past the end of the lane, as in `locate`
+            ended = lane.centerline.project(point) >= lane.centerline.length
+            # How far the lane's direction is from the given heading, in radians
+            error = abs(normalizeAngle(self.headingAt(lane, position) - heading))
             # Nearby lanes can have slightly different headings: then use the distance.
-            return (0, round(abs(error) / math.radians(30)), distance)
+            # Paths starting at the same point are equally near: then use the exact heading.
+            return (0, ended, round(error / math.radians(30)), distance, error)
 
         nearby = self.index.query(point, predicate="dwithin", distance=self.MAX_DISTANCE)
         return min((self.lanes[i] for i in sorted(nearby)), key=badness, default=None)
