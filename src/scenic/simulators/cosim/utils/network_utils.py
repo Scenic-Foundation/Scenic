@@ -5,6 +5,14 @@ from dataclasses import dataclass, field  # Frozen container for the metadata
 from types import MappingProxyType  # Read-only views, so runs cannot change shared data
 import xml.etree.ElementTree as ET  # Parser for METS-R's SUMO XML map
 
+import carla
+
+from scenic.core.object_types import Object
+from scenic.domains.driving.roads import Lane
+from scenic.simulators.carla.utils.utils import scenicToCarlaLocation
+from scenic.simulators.cosim.utils.global_route_planner import GlobalRoutePlanner
+from scenic.simulators.metsr.client import METSRClient
+
 
 @dataclass(frozen=True)  # Shared by every simulation of one simulator, so immutable
 class NetworkMetadata:
@@ -305,6 +313,77 @@ def generate_metsr_trajectory(metadata, trajectory):
             )
     # METS-R finds the way through intersections, and rejects routes which include them.
     return [road for road in roads if not road.startswith(":")]  # SUMO's junction IDs
+
+
+def getRemainingLanes(obj: Object) -> list[Lane]:
+    """Get the lanes of a car's trajectory which it has not passed yet.
+
+    Args:
+        obj: A car which has a trajectory.
+
+    Returns:
+        The lanes from the one the car is on, or all of them if it is on none.
+    """
+    lanes = obj.trajectory
+    start = next(
+        (i for i, lane in enumerate(lanes) if lane.containsPoint(obj.position)),
+        0,  # On none of them: keep the whole trajectory
+    )
+    return lanes[start:]
+
+
+def getCarlaPath(
+    client: METSRClient, planner: GlobalRoutePlanner, obj: Object
+) -> list[carla.Location]:
+    """Get the path CARLA's autopilot follows for a car.
+
+    Queries METS-R for the end of the car's route if the car has no trajectory.
+
+    Args:
+        client: The client of METS-R.
+        planner: Finds routes on CARLA's map.
+        obj: A car which CARLA drives.
+
+    Returns:
+        The end of each lane of the car's trajectory from the one it is on, if it has
+        a trajectory; otherwise points along the route METS-R chose for it.
+    """
+    if obj.trajectory:
+        return [
+            scenicToCarlaLocation(lane.centerline[-1]) for lane in getRemainingLanes(obj)
+        ]
+    return generate_carla_trajectory(client, planner, route=obj.route, obj=obj)
+
+
+def generate_carla_trajectory(
+    client: METSRClient, planner: GlobalRoutePlanner, route: list[str], obj: Object
+) -> list[carla.Location]:
+    """
+    Docstring for generate_carla_trajaectory
+
+    Given a sequence of SUMO roads generate a sequence of CARLA waypoints
+    for CARLA autopilot to follow
+
+    :param client: The client of METS-R
+    :type client: METSRClient
+    :param planner: Finds routes on CARLA's map
+    :type planner: GlobalRoutePlanner
+    :param route: List of SUMO road IDs
+    :type route: List[str]
+    """
+    end = route[-1]
+    (record,) = client.query_centerline([end], 0)  # Lane 0 of last road
+    target_end = record["centerline"][-1]  # End of that lane
+
+    target_start = carla.Location(
+        obj.position.x, -obj.position.y, 0
+    )  # convert METS-R points to CARLA
+    target_end = carla.Location(target_end[0], -target_end[1], 0)
+
+    route = planner.trace_route(target_start, target_end)
+
+    locations = [wp.transform.location for wp, _ in route]
+    return locations
 
 
 def repair_mapping(metadata, road_ids, bubble_road_ids, scenic_roads_by_id):

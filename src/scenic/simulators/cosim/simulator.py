@@ -15,10 +15,9 @@ from scenic.core.simulators import (
     Simulator,
 )
 from scenic.core.vectors import Orientation, Vector
-from scenic.domains.driving.roads import Intersection, Lane, Road
+from scenic.domains.driving.roads import Intersection, Road
 from scenic.domains.driving.simulators import DrivingSimulation, DrivingSimulator
 import scenic.simulators.carla.actions as carla_actions
-from scenic.simulators.carla.blueprints import oldBlueprintNames
 import scenic.simulators.carla.utils.utils as utils
 import scenic.simulators.carla.utils.visuals as visuals
 from scenic.simulators.cosim.utils import (  # Map data, bubbles, handoffs
@@ -28,18 +27,14 @@ from scenic.simulators.cosim.utils import (  # Map data, bubbles, handoffs
 )
 import scenic.simulators.cosim.utils.utils as _utils
 from scenic.simulators.cosim.utils.utils import *
-from scenic.simulators.metsr.client import (
-    CoSimPose,
-    METSRClient,
-    METSRError,
-    VehicleState,
-)
+from scenic.simulators.metsr.client import CoSimPose, METSRClient, METSRError
 from scenic.simulators.metsr.simulator import findRoute, locateFront, startTrip
 from scenic.simulators.metsr.utils import (  # metsrBearing added
     LaneMap,
     frontOffset,
+    getMetsrCenter,
     metsrBearing,
-    metsrToScenic,
+    roadLevelFrontOffset,
     scenicToMETSR,
 )
 from scenic.syntax.veneer import verbosePrint
@@ -57,31 +52,6 @@ class DrivenBy(enum.Enum):
 
     CARLA = enum.auto()  # Inside the bubble
     METSR = enum.auto()  # Outside the bubble
-
-
-def roadLevelFrontOffset(obj: Object) -> Vector:
-    """Get the offset from a car's dynamic position to the point METS-R uses.
-
-    During a simulation, the position is the car's center in x and y, at road level as in
-    the CARLA interface. METS-R uses the middle of its front, also at road level.
-    """
-    return Vector(0, obj.length / 2, 0)
-
-
-def getMetsrCenter(state: VehicleState, obj: Object) -> tuple[Vector, float]:
-    """Get the Scenic position and heading of a car from its state in METS-R.
-
-    Args:
-        state: METS-R's state of the car.
-        obj: The car, for its length.
-
-    Returns:
-        The center of the car, at road level, and its heading.
-    """
-    x, y, z = state.position  # Front of the car, in METS-R
-    front = Vector(x, y, z if z is not None else 0)  # Road level if z is unknown
-    heading = math.radians(-state.bearing)  # As a Scenic heading
-    return metsrToScenic(front, heading, roadLevelFrontOffset(obj)), heading
 
 
 class CosimSimulator(DrivingSimulator):
@@ -453,40 +423,6 @@ class CosimSimulation(DrivingSimulation):
             raise SimulationCreationError(f"could not create {obj}: {e}") from e
         obj.route = route  # Roads to follow, for CARLA's autopilot
 
-    def _getBlueprint(self, obj: Object) -> carla.ActorBlueprint:
-        """Get the CARLA blueprint of an object, with its color.
-
-        Args:
-            obj: The object. If CARLA only has an older version of its blueprint, its
-                ``blueprint`` is changed to that one.
-        """
-        try:
-            blueprint = self.blueprintLib.find(obj.blueprint)
-        except IndexError as e:
-            found = False
-            if obj.blueprint in oldBlueprintNames:
-                for oldName in oldBlueprintNames[obj.blueprint]:
-                    try:
-                        blueprint = self.blueprintLib.find(oldName)
-                        found = True
-                        warnings.warn(
-                            f"CARLA blueprint {obj.blueprint} not found; "
-                            f"using older version {oldName}"
-                        )
-                        obj.blueprint = oldName
-                        break
-                    except IndexError:
-                        continue
-            if not found:
-                raise SimulationCreationError(
-                    f"Unable to find blueprint {obj.blueprint}" f" for object {obj}"
-                ) from e
-        if blueprint.has_attribute("color") and obj.color is not None:
-            c = obj.color
-            c_str = f"{int(c.r*255)},{int(c.g*255)},{int(c.b*255)}"
-            blueprint.set_attribute("color", c_str)
-        return blueprint
-
     def createObjectInCarla(self, obj: Object, update_velocity: bool = False) -> None:
         """
         Docstring for createObjectInCarla
@@ -494,7 +430,7 @@ class CosimSimulation(DrivingSimulation):
         :param obj: Cosimulation car object
         :type obj: Scenic Object
         """
-        blueprint = self._getBlueprint(obj)  # Its model and color
+        blueprint = utils.getBlueprint(self.blueprintLib, obj)  # Its model and color
         if obj.rolename is not None:
             blueprint.set_attribute("role_name", obj.rolename)
 
@@ -1104,7 +1040,7 @@ class CosimSimulation(DrivingSimulation):
         Raises:
             SimulationCreationError: If CARLA has no room for it, which ends the run.
         """
-        blueprint = self._getBlueprint(car)  # Same model and color as the car
+        blueprint = utils.getBlueprint(self.blueprintLib, car)  # As the car itself
         name = f"metsr_boundary_{self.getMetsrPrivateVehId(car)}"  # To tell it apart
         blueprint.set_attribute("role_name", name)
         location = utils.scenicToCarlaLocation(  # Above the road, as for other cars
@@ -1307,7 +1243,8 @@ class CosimSimulation(DrivingSimulation):
         """
         request = obj.autopilot_request
         if request.path is None:
-            self.tm.set_path(obj.carlaActor, self.getCarlaPath(obj))
+            path = network_utils.getCarlaPath(self.metsr_client, self.grp, obj)
+            self.tm.set_path(obj.carlaActor, path)
         carla_actions.SetAutopilotAction.applyTo(request, obj, self)
         obj.active_autopilot = True
 
@@ -1321,72 +1258,13 @@ class CosimSimulation(DrivingSimulation):
         vehicle_id = self.getMetsrPrivateVehId(obj)
         if obj.trajectory and not obj.trajectory_is_active:
             metsr_trajectory = network_utils.generate_metsr_trajectory(
-                self.network_metadata, self._getRemainingLanes(obj)
+                self.network_metadata, network_utils.getRemainingLanes(obj)
             )
             if metsr_trajectory:
                 self.metsr_client.update_vehicle_route(vehicle_id, metsr_trajectory)
                 obj.trajectory_is_active = True  # Sent once per trajectory
         if not obj.isAutopilotRequested():
             accelerations[vehicle_id] = obj.target_acceleration
-
-    def _getRemainingLanes(self, obj: Object) -> list[Lane]:
-        """Get the lanes of a car's trajectory which it has not passed yet.
-
-        Args:
-            obj: A car which has a trajectory.
-
-        Returns:
-            The lanes from the one the car is on, or all of them if it is on none.
-        """
-        lanes = obj.trajectory
-        start = next(
-            (i for i, lane in enumerate(lanes) if lane.containsPoint(obj.position)),
-            0,  # On none of them: keep the whole trajectory
-        )
-        return lanes[start:]
-
-    def getCarlaPath(self, obj: Object) -> list[carla.Location]:
-        """Get the path CARLA's autopilot follows for a car.
-
-        Queries METS-R for the end of the car's route if the car has no trajectory.
-
-        Args:
-            obj: A car which CARLA drives.
-
-        Returns:
-            The end of each lane of the car's trajectory from the one it is on, if it has
-            a trajectory; otherwise points along the route METS-R chose for it.
-        """
-        if obj.trajectory:
-            return [
-                utils.scenicToCarlaLocation(lane.centerline[-1])
-                for lane in self._getRemainingLanes(obj)
-            ]
-        return self.generate_carla_trajectory(route=obj.route, obj=obj)
-
-    def generate_carla_trajectory(self, route: list[str], obj: Object) -> list[Lane]:
-        """
-        Docstring for generate_carla_trajaectory
-
-        Given a sequence of SUMO roads generate a sequence of CARLA waypoints
-        for CARLA autopilot to follow
-
-        :param route: List of SUMO road IDs
-        :type route: List[str]
-        """
-        end = route[-1]
-        (record,) = self.metsr_client.query_centerline([end], 0)  # Lane 0 of last road
-        target_end = record["centerline"][-1]  # End of that lane
-
-        target_start = carla.Location(
-            obj.position.x, -obj.position.y, 0
-        )  # convert METS-R points to CARLA
-        target_end = carla.Location(target_end[0], -target_end[1], 0)
-
-        route = self.grp.trace_route(target_start, target_end)
-
-        locations = [wp.transform.location for wp, _ in route]
-        return locations
 
     def _collect_metsr_vehicle_data(self, objects: list[Object] | None = None):
         """
@@ -1402,48 +1280,3 @@ class CosimSimulation(DrivingSimulation):
         obj_veh_ids = [self.getMetsrPrivateVehId(obj) for obj in objects]  # METS-R IDs
         states = self.metsr_client.query_vehicle(obj_veh_ids)  # In the same order
         return dict(zip(objects, states))  # The `VehicleState` of each object
-
-    def _save_metsr_state(self, file_name=None) -> None:
-        """
-        docstring for _save_metsr_state
-
-        Saves metsr state to a file to allow for reproducible replay
-        """
-        if file_name == None:
-            save_file = f"metsr_state_at_{self.count}.bin"
-        else:
-            save_file = file_name
-        self.metsr_client.save(save_file)
-
-    def check_client_synchronization(self, objs=None, expected=None):
-        """
-        Docstring for synchronize_clients
-
-        :param obj: Cosimulation car object
-        :type obj: Scenic Object[s]
-
-        Default : updates all CoSimulated object states in the METSR simulator
-            (1) Can choose to specify which objects should be updated with obj arguement
-        """
-        all_actors = self.objects if not objs else objs
-        all_veh_data = self._collect_metsr_vehicle_data()
-        for i, obj in enumerate(all_actors):
-
-            veh_data = all_veh_data[obj]
-            if expected:
-                expected_pos = expected[i]
-            else:
-                expected_pos = veh_data.position[:2]  # Where METS-R has the car
-
-            if not math.isclose(obj.position.x, expected_pos[0]) or not math.isclose(
-                obj.position.y, expected_pos[1]
-            ):
-                x, y, z = veh_data.position  # Where METS-R has the car
-                print(
-                    f"Obj: {obj.name} on road: {veh_data.segment} is out of sync "
-                    "discrepancy is:"
-                )  # Its road or connector in METS-R
-                print(
-                    f"(METSR : SCENIC) : x: {x, obj.position.x} y: {y, obj.position.y} "
-                    f"z {z, obj.position.z}"
-                )  # Each coordinate in both

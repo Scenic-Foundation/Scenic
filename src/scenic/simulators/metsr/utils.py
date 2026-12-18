@@ -8,7 +8,9 @@ import shapely
 import shapely.geometry
 
 from scenic.core.geometry import normalizeAngle
+from scenic.core.object_types import Object
 from scenic.core.vectors import Vector
+from scenic.simulators.metsr.client import VehicleState
 
 
 def scenicHeading(bearing):
@@ -32,6 +34,15 @@ def frontOffset(obj):
     return Vector(0, obj.length / 2, -obj.height / 2)
 
 
+def roadLevelFrontOffset(obj: Object) -> Vector:
+    """Get the offset from a car's dynamic position to the point METS-R uses.
+
+    During a simulation, the position is the car's center in x and y, at road level as in
+    the CARLA interface. METS-R uses the middle of its front, also at road level.
+    """
+    return Vector(0, obj.length / 2, 0)
+
+
 def scenicToMETSR(position, heading, offset):
     """Convert the Scenic position of an object to METS-R's, given its `frontOffset`."""
     return position + offset.rotatedBy(heading)
@@ -40,6 +51,22 @@ def scenicToMETSR(position, heading, offset):
 def metsrToScenic(position, heading, offset):
     """Convert the METS-R position of an object to Scenic's, given its `frontOffset`."""
     return position - offset.rotatedBy(heading)
+
+
+def getMetsrCenter(state: VehicleState, obj: Object) -> tuple[Vector, float]:
+    """Get the Scenic position and heading of a car from its state in METS-R.
+
+    Args:
+        state: METS-R's state of the car.
+        obj: The car, for its length.
+
+    Returns:
+        The center of the car, at road level, and its heading.
+    """
+    x, y, z = state.position  # Front of the car, in METS-R
+    front = Vector(x, y, z if z is not None else 0)  # Road level if z is unknown
+    heading = math.radians(-state.bearing)  # As a Scenic heading
+    return metsrToScenic(front, heading, roadLevelFrontOffset(obj)), heading
 
 
 @dataclass(frozen=True)
