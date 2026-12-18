@@ -1,7 +1,6 @@
 """Assorted utility functions."""
 
 import bz2
-import collections
 from contextlib import contextmanager
 import functools
 import itertools
@@ -13,6 +12,7 @@ import sys
 import typing
 import warnings
 import weakref
+import random
 
 import numpy
 import trimesh
@@ -46,10 +46,10 @@ def cached(oldMethod):
             return value
 
     def clearer(self):
-        try:
-            delattr(self, storageName)
-        except AttributeError:
-            pass
+        self.__dict__.pop(storageName, None)
+
+    # Record where the cached value is stored, for `clearAllCaches`.
+    clearer._scenic_cache_attr = storageName
 
     wrapper._scenic_cache_clearer = clearer
 
@@ -70,7 +70,9 @@ def cached_method(oldMethod):
 
     @functools.wraps(oldMethod)
     def wrapper(self, *args, **kwargs):
-        caches = _methodCaches.get(self, collections.defaultdict(dict))
+        caches = _methodCaches.get(self)
+        if caches is None:
+            caches = _methodCaches[self] = {}
         cachedMethod = caches.get(name)
         if cachedMethod is None:
             cachedMethod = functools.lru_cache(maxsize=None)(oldMethod)
@@ -78,7 +80,9 @@ def cached_method(oldMethod):
         return cachedMethod(self, *args, **kwargs)
 
     def clearer(self):
-        caches = _methodCaches.get(self, collections.defaultdict(dict))
+        caches = _methodCaches.get(self)
+        if caches is None:
+            return
         cachedMethod = caches.get(name)
         if cachedMethod:
             cachedMethod.cache_clear()
@@ -90,6 +94,35 @@ def cached_method(oldMethod):
 
 def cached_property(oldMethod):
     return property(cached(oldMethod))
+
+
+_cachedAttrNames = weakref.WeakKeyDictionary()
+
+
+def clearAllCaches(obj):
+    """Clear all caches of an object created by `cached` and `cached_method`."""
+    cls = type(obj)
+    attrNames = _cachedAttrNames.get(cls)
+    if attrNames is None:
+        attrNames = _cachedAttrNames[cls] = _findCachedAttrNames(cls)
+    values = obj.__dict__
+    # Faster than `pop`, since the caches are almost always empty
+    for name in attrNames:
+        if name in values:
+            del values[name]
+    _methodCaches.pop(obj, None)
+
+
+def _findCachedAttrNames(cls):
+    names = set()
+    for sc in cls.__mro__:
+        for value in sc.__dict__.values():
+            if isinstance(value, property):
+                value = value.fget
+            clearer = getattr(value, "_scenic_cache_clearer", None)
+            if name := getattr(clearer, "_scenic_cache_attr", None):
+                names.add(name)
+    return tuple(names)
 
 
 def argsToString(args, kwargs={}):
@@ -307,6 +340,48 @@ def repairMesh(mesh, pitch=(1 / 2) ** 6, verbose=True):
     raise ValueError("Mesh could not be repaired.")
 
 
+def findMeshInteriorPoint(mesh, num_samples=None):
+    # Use center of mass if it's contained
+    com = mesh.bounding_box.center_mass
+    if mesh.contains([com])[0]:
+        return com
+
+    # Try sampling a point inside the volume
+    if num_samples is None:
+        p_volume = mesh.volume / mesh.bounding_box.volume
+        if p_volume > 0.99:
+            num_samples = 1
+        else:
+            num_samples = math.ceil(min(1e6, max(1, math.log(0.01, 1 - p_volume))))
+
+    # Do the "random" number generation ourselves so that it's deterministic
+    # (this helps debugging and reproducibility)
+    rng = numpy.random.default_rng(49493130352093220597973654454967996892)
+    pts = (rng.random((num_samples, 3)) * mesh.extents) + mesh.bounds[0]
+    samples = pts[mesh.contains(pts)]
+    if samples.size > 0:
+        return samples[0]
+
+    # If all else fails, take a point from the surface and move inward
+    surfacePt, index = list(zip(*mesh.sample(1, return_index=True)))[0]
+    inward = -mesh.face_normals[index]
+    startPt = surfacePt + 1e-6 * inward
+    hits, _, _ = mesh.ray.intersects_location(
+        ray_origins=[startPt],
+        ray_directions=[inward],
+        multiple_hits=False,
+    )
+    if hits.size > 0:
+        endPt = hits[0]
+        midPt = (surfacePt + endPt) / 2.0
+        if mesh.contains([midPt])[0]:
+            return midPt
+
+    # Should never get here with reasonable geometry, but we return a surface
+    # point just in case.
+    return surfacePt  # pragma: no cover
+
+
 class DefaultIdentityDict:
     """Dictionary which is the identity map by default.
 
@@ -351,3 +426,9 @@ else:
                 wrapped = wrapped.__wrapped__
             globalns = getattr(wrapped, "__globals__", {})
         return typing.get_type_hints(obj, globalns, localns)
+
+
+def setSeed(seed):
+    """Set the random seed used by Scenic"""
+    random.seed(seed)
+    numpy.random.seed(seed)

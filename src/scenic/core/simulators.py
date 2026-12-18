@@ -18,6 +18,8 @@ import numbers
 import time
 import types
 
+import numpy
+
 from scenic.core.distributions import RejectionException
 from scenic.core.dynamics import GuardViolation, RejectSimulationException
 from scenic.core.dynamics.actions import Action, _EndScenarioAction, _EndSimulationAction
@@ -31,7 +33,8 @@ from scenic.core.object_types import (
 )
 from scenic.core.requirements import RequirementType
 from scenic.core.serialization import Serializer
-from scenic.core.vectors import Vector
+from scenic.core.vectors import Orientation, Vector
+
 
 
 class SimulatorInterfaceWarning(UserWarning):
@@ -51,6 +54,11 @@ class SimulationCreationError(Exception):
 
 class DivergenceError(Exception):
     """Exception indicating simulation replay failed due to simulator nondeterminism."""
+
+    pass
+
+class ObjectMissingInSimulation(Exception):
+    """Exception indicating that the corresponding object is not accesible as expected in the simulator instance"""
 
     pass
 
@@ -80,6 +88,7 @@ class Simulator(abc.ABC):
         maxIterations=1,
         *,
         timestep=None,
+        name=None,
         verbosity=None,
         raiseGuardViolations=False,
         replay=None,
@@ -103,6 +112,8 @@ class Simulator(abc.ABC):
                 default provided by the simulator interface. Some interfaces may not
                 allow arbitrary time step lengths or may require the timestep to be set
                 when creating the `Simulator` and not customized per-simulation.
+            name (str): Name of the simulation, if any. Used to identify the simulation
+                when saving records to files and in debugging messages.
             verbosity (int): If not `None`, override Scenic's global verbosity level
                 (from the :option:`--verbosity` option or `scenic.setDebuggingOptions`).
             raiseGuardViolations (bool): Whether violations of preconditions/invariants
@@ -175,10 +186,14 @@ class Simulator(abc.ABC):
         simulation = None
         while not simulation and (maxIterations is None or iterations < maxIterations):
             iterations += 1
+            if maxIterations == 1:
+                simName = str(name) if name else "1"
+            else:
+                simName = f"{name}.{iterations}" if name else str(iterations)
             simulation = self._runSingleSimulation(
                 scene,
                 maxSteps,
-                name=iterations,
+                name=simName,
                 verbosity=verbosity,
                 timestep=timestep,
                 raiseGuardViolations=raiseGuardViolations,
@@ -307,6 +322,17 @@ class Simulation(abc.ABC):
         RejectSimulationException: if a requirement is violated.
     """
 
+    #: Whether `getProperties` provides :prop:`orientation` directly.
+    #:
+    #: Simulator interfaces which can cheaply report an object's orientation as a
+    #: quaternion (or other rotation representation) should set this to `True` and
+    #: return an `Orientation` for the :prop:`orientation` property instead of the
+    #: Euler angles :prop:`yaw`, :prop:`pitch`, and :prop:`roll`. Those angles are
+    #: then derived from :prop:`orientation` only if and when they are actually used,
+    #: avoiding a pair of conversions between quaternions and Euler angles on every
+    #: time step.
+    providesOrientation = False
+
     def __init_subclass__(cls):
         super().__init_subclass__()
 
@@ -331,6 +357,7 @@ class Simulation(abc.ABC):
         continueAfterDivergence=False,
         verbosity=0,
     ):
+        self.screen = None
         self.result = None
         self.scene = scene
         self.objects = []
@@ -371,15 +398,10 @@ class Simulation(abc.ABC):
             # Run the simulation.
             terminationType, terminationReason = self._run(dynamicScenario, maxSteps)
 
-            # Stop all remaining scenarios.
-            # (and reject if some 'require eventually' condition was never satisfied)
+            # Stop all remaining scenarios (and handle their `record final` statements;
+            # also reject if some `require eventually` condition was never satisfied).
             for scenario in tuple(reversed(veneer.runningScenarios)):
                 scenario._stop("simulation terminated")
-
-            # Record finally-recorded values.
-            values = dynamicScenario._evaluateRecordedExprs(RequirementType.recordFinal)
-            for name, val in values.items():
-                self.records[name] = val
 
             # Package up simulation results into a compact object.
             result = SimulationResult(
@@ -423,14 +445,29 @@ class Simulation(abc.ABC):
             terminationReason = dynamicScenario._step()
             terminationType = TerminationType.scenarioComplete
 
+            # Update observations of objects with sensors
+            for obj in self.objects:
+                if not obj.sensors:
+                    continue
+                obj.observations.update(
+                    {key: sensor.getObservation() for key, sensor in obj.sensors.items()}
+                )
+
             # Record current state of the simulation
-            self.recordCurrentState()
+            self._recordCurrentState()
 
             # Run monitors
             newReason = dynamicScenario._runMonitors()
             if newReason is not None:
                 terminationReason = newReason
                 terminationType = TerminationType.terminatedByMonitor
+
+            # Check if users manually closed out display for simulator
+            if "Dead" in str(self.screen):
+                return (
+                    TerminationType.terminatedByUser,
+                    "user manually terminated simulation",
+                )
 
             # "Always" and scenario-level requirements have been checked;
             # now safe to terminate if the top-level scenario has finished,
@@ -571,22 +608,18 @@ class Simulation(abc.ABC):
         """
         raise NotImplementedError
 
-    def recordCurrentState(self):
-        dynamicScenario = self.scene.dynamicScenario
-        records = self.records
-
-        # Record initially-recorded values
-        if self.currentTime == 0:
-            values = dynamicScenario._evaluateRecordedExprs(RequirementType.recordInitial)
-            for name, val in values.items():
-                records[name] = val
-
-        # Record time-series values
-        values = dynamicScenario._evaluateRecordedExprs(RequirementType.record)
-        for name, val in values.items():
-            records[name].append((self.currentTime, val))
+    def _recordCurrentState(self):
+        # Record values of `record initial` and `record` statements.
+        # (calls _record and _recordTimeSeries below)
+        self.scene.dynamicScenario._updateRecords()
 
         self.trajectory.append(self.currentState())
+
+    def _record(self, name, value):
+        self.records[name] = value
+
+    def _recordTimeSeries(self, name, value):
+        self.records[name].append((self.currentTime, value))
 
     def replayCanContinue(self):
         if not self.replaying:
@@ -669,7 +702,10 @@ class Simulation(abc.ABC):
         """
         for obj in self.objects:
             # Get latest values of dynamic properties from simulation and assign them
-            dynTypes = obj._simulatorProvidedProperties
+            if self.providesOrientation:
+                dynTypes = obj._simulatorProvidedPropertiesGivenOrientation
+            else:
+                dynTypes = obj._simulatorProvidedProperties
             properties = set(dynTypes)
             values = self.getProperties(obj, properties)
             if values is not None:
@@ -697,8 +733,9 @@ class Simulation(abc.ABC):
                     # Assign the new value
                     setattr(obj, prop, value)
 
-                # Recompute dynamic final properties
-                obj._recomputeDynamicFinals()
+                # Mark properties derived from the ones we just assigned as stale;
+                # they will be recomputed on demand (see `Constructible.__getattr__`)
+                obj._invalidateDerivedProperties(self.providesOrientation)
 
                 # Clear caches to ensure that cached properties like visibleRegion, etc.
                 # are recomputed
@@ -752,9 +789,19 @@ class Simulation(abc.ABC):
         """
         diff = None
         if isinstance(expected, numbers.Real):
-            diff = actual - expected
+            diff = abs(actual - expected)
         elif isinstance(expected, Vector):
             diff = (actual - expected).norm()
+        elif isinstance(expected, Orientation):
+            if expected == actual:
+                # Identical orientations; the formula below would report them as
+                # differing by a tiny angle, since rounding error can make the dot
+                # product of a unit quaternion with itself come out just under 1.
+                diff = 0
+            else:
+                # Angle of the rotation taking one orientation to the other.
+                dot = abs(numpy.dot(expected.q, actual.q))
+                diff = 2 * math.acos(min(1, dot))
         if diff:
             return diff > self.divergenceTolerance
         else:
@@ -765,6 +812,12 @@ class Simulation(abc.ABC):
         """Read the values of the given properties of the object from the simulator.
 
         Implemented by subclasses.
+
+        The properties requested are the :term:`dynamic properties` of the object which
+        the simulator is responsible for. Note that the set depends on
+        `providesOrientation`: if it is `True`, ``properties`` contains
+        :prop:`orientation` (whose value must be an `Orientation`) instead of
+        :prop:`yaw`, :prop:`pitch`, and :prop:`roll`.
 
         Args:
             obj (Object): Scenic object in question.
@@ -780,11 +833,28 @@ class Simulation(abc.ABC):
         """Return the current state of the simulation.
 
         The definition of 'state' is up to the simulator; the 'state' is simply saved
-        at each time step to define the 'trajectory' of the simulation.
+        at each time step to define the 'trajectory' of the simulation. Changing this
+        method is however discouraged, unless one is adding additional attributes to
+        the returned ``SimulationState`` object.
 
-        The default implementation returns a tuple of the positions of all objects.
+        The default implementation returns a custom ``SimulationState`` object, which is a tuple
+        of positions of all objects (for backwards compatibility) and also has two attributes:
+        ``positions`` and ``orientations``, which are themselves tuples of the positions and
+        orientations of all objects.
         """
-        return tuple(obj.position for obj in self.objects)
+
+        class SimulationState(tuple):
+            def __new__(cls, positions, orientations):
+                return super().__new__(cls, positions)
+
+            def __init__(self, positions, orientations):
+                self.positions = positions
+                self.orientations = orientations
+
+        positions = tuple(obj.position for obj in self.objects)
+        orientation = tuple(obj.orientation for obj in self.objects)
+
+        return SimulationState(positions, orientation)
 
     @property
     def currentRealTime(self):
@@ -886,6 +956,9 @@ class TerminationType(enum.Enum):
 
     #: A :term:`dynamic behavior` used :keyword:`terminate simulation` to end the simulation.
     terminatedByBehavior = "a behavior terminated the simulation"
+
+    #: A user manually intervenes and closes display window
+    terminatedByUser = "manually terminated by user"
 
 
 class SimulationResult:

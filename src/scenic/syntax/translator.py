@@ -41,6 +41,7 @@ import scenic.core.errors as errors
 from scenic.core.errors import InvalidScenarioError, PythonCompileError
 from scenic.core.lazy_eval import needsLazyEvaluation
 import scenic.core.pruning as pruning
+from scenic.core.serialization import deterministicHash
 from scenic.core.utils import cached_property
 from scenic.syntax.compiler import compileScenicAST
 from scenic.syntax.parser import parse_string
@@ -53,7 +54,7 @@ import scenic.syntax.veneer as veneer
 class CompileOptions:
     """Internal class for capturing options used when compiling a scenario."""
 
-    # N.B. update `hash` below when adding a new field
+    # N.B. update `_hashMapping` below when adding a new field
 
     #: Whether or not the scenario uses `2D compatibility mode`.
     mode2D: bool = False
@@ -64,25 +65,20 @@ class CompileOptions:
     #: Selected modular scenario, if any.
     scenario: Optional[str] = None
 
+    def _hashMapping(self):
+        mapping = {"mode2D": self.mode2D}
+        if self.modelOverride:
+            mapping["modelOverride"] = self.modelOverride
+        if self.scenario:
+            mapping["scenario"] = self.scenario
+        for k, v in self.paramOverrides.items():
+            mapping[f"param:{k}"] = v
+        return mapping
+
     @cached_property
     def hash(self):
         """Deterministic hash saved in serialized scenes to catch option mismatches."""
-        stream = io.BytesIO()
-        stream.write(bytes([self.mode2D]))
-        if self.modelOverride:
-            stream.write(self.modelOverride.encode())
-        for key in sorted(self.paramOverrides.keys()):
-            stream.write(key.encode())
-            value = self.paramOverrides[key]
-            if isinstance(value, (int, float, str)):
-                stream.write(str(value).encode())
-            else:
-                stream.write([0])
-        if self.scenario:
-            stream.write(self.scenario.encode())
-        # We can't use `hash` because it is not deterministic
-        # (e.g. the hashes of strings are randomized)
-        return hashlib.blake2b(stream.getvalue(), digest_size=4).digest()
+        return deterministicHash(self._hashMapping(), digest_size=4)
 
 
 def scenarioFromString(
@@ -169,12 +165,14 @@ def _scenarioFromStream(
     oldModules = list(sys.modules.keys())
     try:
         with topLevelNamespace(path) as namespace:
-            compileStream(stream, namespace, compileOptions, filename)
+            veneer.activate(compileOptions, namespace)
+            compileStream(stream, namespace, compileOptions, filename, activate=False)
+        # Construct a Scenario from the resulting namespace
+        return constructScenarioFrom(namespace, scenario)
     finally:
+        veneer.deactivate()
         if not _cacheImports:
             purgeModulesUnsafeToCache(oldModules)
-    # Construct a Scenario from the resulting namespace
-    return constructScenarioFrom(namespace, scenario)
 
 
 @contextmanager
@@ -262,7 +260,7 @@ def purgeModulesUnsafeToCache(oldModules):
         del sys.modules[name]
 
 
-def compileStream(stream, namespace, compileOptions, filename):
+def compileStream(stream, namespace, compileOptions, filename, activate=True):
     """Compile a stream of Scenic code and execute it in a namespace.
 
     The compilation procedure consists of the following main steps:
@@ -278,7 +276,10 @@ def compileStream(stream, namespace, compileOptions, filename):
     if errors.verbosityLevel >= 2:
         veneer.verbosePrint(f"  Compiling Scenic module from {filename}...")
         startTime = time.time()
-    veneer.activate(compileOptions, namespace)
+
+    if activate:
+        veneer.activate(compileOptions, namespace)
+
     try:
         # Execute preamble
         exec(compile(preamble, "<veneer>", "exec"), namespace)
@@ -324,7 +325,9 @@ def compileStream(stream, namespace, compileOptions, filename):
         astHash = astHasher.digest()
         storeScenarioStateIn(namespace, requirements, astHash, compileOptions)
     finally:
-        veneer.deactivate()
+        if activate:
+            veneer.deactivate()
+
     if errors.verbosityLevel >= 2:
         totalTime = time.time() - startTime
         veneer.verbosePrint(f"  Compiled Scenic module in {totalTime:.4g} seconds.")
@@ -651,6 +654,7 @@ def gatherBehaviorNamespacesFrom(behaviors):
 def constructScenarioFrom(namespace, scenarioName=None):
     """Build a Scenario object from an executed Scenic module."""
     modularScenarios = namespace["_scenarios"]
+    topLevelScenario = namespace["_scenario"]
 
     def isModularScenario(thing):
         return isinstance(thing, type) and issubclass(thing, DynamicScenario)
@@ -675,12 +679,17 @@ def constructScenarioFrom(namespace, scenarioName=None):
     elif modularScenarios and not modularScenarios[0]._requiresArguments():
         dynScenario = modularScenarios[0]()
     else:
-        dynScenario = namespace["_scenario"]
+        dynScenario = topLevelScenario
 
     if not dynScenario._prepared:  # true for all except top-level scenarios
+        # Inherit ego, workspace, etc. from top level
+        dynScenario._inherit(topLevelScenario)
+
         # Execute setup block (if any) to create objects and requirements;
         # extract any requirements and scan for relations used for pruning
+        dynScenario._inherit(topLevelScenario)
         dynScenario._prepare(delayPreconditionCheck=True)
+        
     scenario = dynScenario._toScenario(namespace)
 
     # Prune infeasible parts of the space

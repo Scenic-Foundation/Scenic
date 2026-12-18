@@ -7,15 +7,14 @@ For pickling, see ``test_pickle.py`` and many other tests marked with
 import io
 import math
 import random
-import subprocess
-import sys
 
 import numpy
 import pytest
 
-from scenic.core.serialization import SerializationError, Serializer
+from scenic.core.serialization import SerializationError, Serializer, deterministicHash
 from scenic.core.simulators import DivergenceError, DummySimulator
 from tests.utils import (
+    OrientationSimulator,
     areEquivalent,
     compileScenic,
     getEgoActionsFrom,
@@ -46,17 +45,18 @@ def skeleton(scene):
     return {"objects": objs, "params": scene.params}
 
 
-def assertSceneEquivalence(scene1, scene2, ignoreDynamics=False, ignoreConstProps=False):
+def assertSceneEquivalence(scene1, scene2, ignoreScenario=False):
     assert skeleton(scene1) == skeleton(scene2)
     # Samples may not be equivalent since we only serialize random values which actually
     # get used in the scene; so need to delete them before checking equivalence.
     del scene1.sample, scene2.sample
-    if ignoreDynamics:
+    if ignoreScenario:
+        del scene1.scenario, scene2.scenario
         del scene1.dynamicScenario, scene2.dynamicScenario
     for obj in scene1.objects + scene2.objects:
-        if ignoreConstProps:
+        del obj._sampleParent
+        if ignoreScenario:
             del obj._constProps
-        if ignoreDynamics:
             del obj._parentScenario
     assert areEquivalent(scene1, scene2)
 
@@ -71,7 +71,11 @@ class TestExportToScenicCode:
         scene1.dumpAsScenicCode(stream)
         code = stream.getvalue()
         scene2 = sampleSceneFrom(code)
-        assertSceneEquivalence(scene1, scene2, ignoreDynamics=True, ignoreConstProps=True)
+        assertSceneEquivalence(
+            scene1,
+            scene2,
+            ignoreScenario=True,
+        )
 
 
 # Serializing scenes and simulations given a compiled scenario
@@ -159,7 +163,7 @@ class TestExportToBytes:
     def test_bytes(self):
         checkValueEncoding(b"", bytes)
         checkValueEncoding(b"\x00", bytes)
-        checkValueEncoding(b"\xFF", bytes)
+        checkValueEncoding(b"\xff", bytes)
         checkValueEncoding(b"\x00123456", bytes)
 
     def test_str(self):
@@ -254,6 +258,18 @@ class TestExportToBytes:
     def test_scene_inconsistent_mode(self):
         sc1 = compileScenic(simpleScenario)
         sc2 = compileScenic(simpleScenario, mode2D=True)
+        scene1 = sampleScene(sc1)
+        data = sc1.sceneToBytes(scene1)
+        with pytest.raises(SerializationError):
+            sc2.sceneFromBytes(data)
+
+    def test_scene_inconsistent_params(self):
+        code = """
+            ego = new Object
+            param x = 1
+        """
+        sc1 = compileScenic(code, params={"x": 1})
+        sc2 = compileScenic(code, params={"x": 2})
         scene1 = sampleScene(sc1)
         data = sc1.sceneToBytes(scene1)
         with pytest.raises(SerializationError):
@@ -442,6 +458,39 @@ class TestSimulationReplay:
         with pytest.raises(DivergenceError):
             sim.replay(scene, replay, maxSteps=5, divergenceTolerance=0.004)
 
+    def test_divergence_scalar(self):
+        sim = DummySimulator().simulate(sampleSceneFrom("ego = new Object"), maxSteps=1)
+        sim.divergenceTolerance = 0.1
+        for actual in (0.95, 1.05):
+            assert not sim.valuesHaveDiverged(None, "speed", 1, actual)
+        for actual in (0.5, 1.5):
+            assert sim.valuesHaveDiverged(None, "speed", 1, actual)
+
+    def orientationDivergenceHelper(self, spin, maxSteps=1):
+        scene = sampleSceneFrom("ego = new Object")
+        sim = OrientationSimulator(spin=spin).simulate(
+            scene, maxSteps=maxSteps, maxIterations=1, enableDivergenceCheck=True
+        )
+        return scene, sim.getReplay()
+
+    def test_divergence_orientation(self):
+        scene, replay = self.orientationDivergenceHelper(spin=0.1)
+        sim = OrientationSimulator(spin=0.2)
+        with pytest.raises(DivergenceError):
+            sim.replay(scene, replay, maxSteps=1)
+
+    def test_divergence_orientation_none(self):
+        scene, replay = self.orientationDivergenceHelper(spin=0.1)
+        OrientationSimulator(spin=0.1).replay(scene, replay, maxSteps=1)
+
+    def test_divergence_orientation_tolerance(self):
+        scene, replay = self.orientationDivergenceHelper(spin=0.1)
+        sim = OrientationSimulator(spin=0.105)
+        # The orientations differ by an angle of 0.005 radians.
+        sim.replay(scene, replay, maxSteps=1, divergenceTolerance=0.006)
+        with pytest.raises(DivergenceError):
+            sim.replay(scene, replay, maxSteps=1, divergenceTolerance=0.004)
+
     def test_divergence_continue(self):
         scene = sampleSceneFrom(
             """
@@ -481,3 +530,16 @@ class TestSimulationReplay:
         data = scenario.simulationToBytes(sim1)
         sim2 = scenario.simulationFromBytes(data, simulator, maxSteps=1)
         assert getEgoActionsFrom(sim1) == getEgoActionsFrom(sim2)
+
+
+def test_deterministic_hash_non_scalar_values():
+    class Foo:
+        pass
+
+    mapping1 = {"a": Foo()}
+    mapping2 = {"a": Foo()}  # different instance, still non-scalar
+
+    digest1 = deterministicHash(mapping1)
+    digest2 = deterministicHash(mapping2)
+    # Non-scalar values should hash in a stable way, independent of identity.
+    assert digest1 == digest2

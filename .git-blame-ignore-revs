@@ -5,3 +5,7 @@
 c6c83f95ff370b75c3ee7130dbd8071bfe8b285a
 # Cleaned up test quote spacing
 995cd182924dc9e3dbbc941c5b75454ea0cdaaca
+# Ran black on entire codebase 
+cb51d08fda00df5588a418df42d9d652472f505f
+# Ran black and isort on cosim and metsr
+a96bf1156625287da9dc48fd43c06fc0231ca529
