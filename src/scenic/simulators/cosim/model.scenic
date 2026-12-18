@@ -20,9 +20,9 @@ param metsr_port = 4000
 param address = "10.0.0.122"
 param carla_port = 2000
 param timestep = 0.1
+param boundaryDist = 6  # Meters past an exit within which METS-R's cars are shown in CARLA
 param snapToGroundDefault = is2DMode()
 param metsr_sim_dir = None
-param run_name = None
 param metsr_viz_port = 8080
 param render = True
 
@@ -37,7 +37,7 @@ simulator CosimSimulator(
     map_path = globalParameters.map,
     timestep = globalParameters.timestep,
     bubble_size = globalParameters.bubble_size,
-    run_name = globalParameters.run_name,
+    boundary_dist = globalParameters.boundaryDist,  # Passed on like bubble_size
     metsr_sim_dir = globalParameters.metsr_sim_dir,
     metsr_viz_port = globalParameters.metsr_viz_port,
     render = globalParameters.render,
