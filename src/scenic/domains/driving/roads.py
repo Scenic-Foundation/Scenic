@@ -1116,14 +1116,20 @@ class Signal:
 
         A halt at a road end is treated as a junction contact: only the
         arriving direction is kept, because device orientation is often lamp
-        facing rather than traffic. Otherwise ``orientation`` is compared to
-        whether the lane travels with the road (+s).
+        facing rather than traffic. A stop or yield whose pole stands off the
+        centerline controls the lanes on that side. Otherwise ``orientation``
+        is compared to whether the lane travels with the road (+s).
         """
         if self._halts_at_road_end(lane.road):
             return self._lane_arrives_at_halt(lane)
+        is_forward = any(sec.isForward for sec in lane.sections)
+        # CARLA stop signs face the lanes they control, and that facing is
+        # often stored as the opposite orientation. The pole stands beside
+        # the controlled lanes: t < 0 is the right side (+s), t > 0 the left.
+        if self._isHaltLocation() and self.t is not None and abs(self.t) > 0.5:
+            return is_forward if self.t < 0 else not is_forward
         if self.orientation in (None, "none"):
             return True
-        is_forward = any(sec.isForward for sec in lane.sections)
         if self.orientation == "+":
             return is_forward
         if self.orientation == "-":
@@ -1564,7 +1570,7 @@ class Network:
 
         :meta private:
         """
-        return 43
+        return 44
 
     class DigestMismatchError(Exception):
         """Exception raised when loading a cached map not matching the original file."""

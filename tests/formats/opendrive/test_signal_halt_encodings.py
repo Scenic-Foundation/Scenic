@@ -75,10 +75,10 @@ MAP_DEPRECATED_LOGICAL = f"""<?xml version="1.0" encoding="UTF-8"?>
 {_TWOWAY_LANES}
     </lanes>
     <signals>
-      <signal s="12.0" t="-1.75" id="10" name="legacy_stop" dynamic="no"
+      <signal s="12.0" t="1.75" id="10" name="legacy_stop" dynamic="no"
               orientation="-" zOffset="2" type="206" country="OpenDRIVE"
               subtype="-1" value="-1">
-        <positionRoad roadId="1" s="16.0" t="-4.0" zOffset="2" hOffset="0"/>
+        <positionRoad roadId="1" s="16.0" t="4.0" zOffset="2" hOffset="0"/>
       </signal>
       <signal s="28.0" t="-1.75" id="11" name="legacy_yield" dynamic="no"
               orientation="+" zOffset="2" type="205" country="OpenDRIVE"
@@ -693,16 +693,16 @@ def test_town01_exit_lane_does_not_halt_at_entry(getAssetPath):
 def test_type_code_tag_does_not_override_an_explicit_priority(tmp_path):
     """A yield priority on a type-206 sign stays a yield."""
     xml = MAP_DEPRECATED_LOGICAL.replace(
-        """      <signal s="12.0" t="-1.75" id="10" name="legacy_stop" dynamic="no"
+        """      <signal s="12.0" t="1.75" id="10" name="legacy_stop" dynamic="no"
               orientation="-" zOffset="2" type="206" country="OpenDRIVE"
               subtype="-1" value="-1">
-        <positionRoad roadId="1" s="16.0" t="-4.0" zOffset="2" hOffset="0"/>
+        <positionRoad roadId="1" s="16.0" t="4.0" zOffset="2" hOffset="0"/>
       </signal>""",
-        """      <signal s="12.0" t="-1.75" id="10" name="legacy_stop" dynamic="no"
+        """      <signal s="12.0" t="1.75" id="10" name="legacy_stop" dynamic="no"
               orientation="-" zOffset="2" type="206" country="OpenDRIVE"
               subtype="-1" value="-1">
         <semantics><priority type="yield"/></semantics>
-        <positionRoad roadId="1" s="16.0" t="-4.0" zOffset="2" hOffset="0"/>
+        <positionRoad roadId="1" s="16.0" t="4.0" zOffset="2" hOffset="0"/>
       </signal>""",
     )
     signal = signal_on(road_by_id(load_network(tmp_path, xml), 1), 10)
@@ -933,6 +933,33 @@ def test_light_without_a_maneuver_is_not_drawn_on_the_lane(tmp_path):
     heads = [patch for patch in ax.patches if type(patch).__name__ == "Rectangle"]
     assert len(heads) == 1
     plt.close()
+
+
+def test_stop_sign_controls_the_lanes_beside_its_pole(tmp_path):
+    """CARLA orientation can name the exit; the pole stands by the approach."""
+    xml = f"""<?xml version="1.0" encoding="UTF-8"?>
+<OpenDRIVE>
+  <header revMajor="1" revMinor="4" name="stop_pole_side" version="1.0"/>
+  <road name="Approach" length="40.0" id="1" junction="-1">
+    <planView>
+      <geometry s="0" x="0.0" y="0.0" hdg="0.0" length="40.0"><line/></geometry>
+    </planView>
+    <lanes>
+{_TWOWAY_LANES}
+    </lanes>
+    <signals>
+      <signal s="30.0" t="-6.0" id="1" name="stop" dynamic="no"
+              orientation="-" zOffset="2" type="206" country="OpenDRIVE"
+              subtype="-1" value="-1"/>
+    </signals>
+  </road>
+</OpenDRIVE>
+"""
+    road = road_by_id(load_network(tmp_path, xml), 1)
+    lanes = lanes_by_id(road)
+    stop = signal_on(road, 1)
+    assert stop.stoppingPositionOn(lanes[-1]) is not None
+    assert stop.stoppingPositionOn(lanes[1]) is None
 
 
 def test_sampled_curve_does_not_put_the_halt_on_the_exit_lanes(tmp_path):
