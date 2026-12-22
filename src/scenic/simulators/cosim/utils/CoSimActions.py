@@ -5,15 +5,8 @@ from scenic.simulators.carla.model import Vehicle
 from scenic.simulators.cosim.simulator import DrivenBy
 
 
-class BackgroundDriver:
-    """
-    Non ego background driver
-        Background vehicles are allowed to use autopilot
-        behaviors, where low level controllers are handled
-        by the relevent simulator
-            (1) Carla if applicable
-            (2) METSR by default
-    """
+class MetsrDriver:
+    """Mixin for cars which can take `SetAccelerationAction` while METS-R drives them."""
 
 
 class CoSimAction:
@@ -59,7 +52,7 @@ class SetAccelerationAction(Action, CoSimAction):
 
     def canBeTakenBy(self, agent) -> bool:
         return (
-            isinstance(agent, BackgroundDriver)
+            isinstance(agent, MetsrDriver)
             and agent.getDrivingSimulator() is DrivenBy.METSR
         )
 
