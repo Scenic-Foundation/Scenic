@@ -427,6 +427,51 @@ class CosimSimulation(DrivingSimulation):
             raise SimulationCreationError(f"could not create {obj}: {e}") from e
         obj.route = route  # Roads to follow, for CARLA's autopilot
 
+    def createBackgroundCarInMetsr(self, obj: Object) -> None:
+        """Create a car for METS-R to place at the start of a road outside the bubble.
+
+        METS-R puts the car on its origin road, or queues it there until there is room,
+        then drives it. A random origin is one of the roads not co-simulated now.
+        """
+        vehicle_id = self.getMetsrPrivateVehId(obj)  # The car's METS-R ID
+        try:  # Any refusal from METS-R means the car cannot be created
+            destination = network_utils.getMetsrRoad(
+                self.lane_map, obj.destination, "destination"
+            )
+            origin = network_utils.getMetsrRoad(self.lane_map, obj.origin, "origin")
+            if origin is None:
+                origins = [
+                    road
+                    for road in self.valid_metsr_roads
+                    if road not in self.carla_control_roads and road != destination
+                ]
+                origins = random.sample(origins, len(origins))
+            elif origin in self.carla_control_roads:
+                raise METSRError(f"origin road {origin} is co-simulated")
+            elif origin == destination:
+                raise METSRError(f"origin and destination are both road {origin}")
+            else:
+                origins = [origin]
+            for origin in origins:
+                lane = next(l for l in self.lane_map.lanes if l.segment == origin)
+                try:
+                    _, _, route = findRoute(
+                        self.metsr_client, self.lane_map, [(lane, None)], obj.destination
+                    )
+                except METSRError:
+                    continue
+                break
+            else:
+                raise METSRError(
+                    f"METS-R has no route to {obj.destination} from those origins"
+                )
+            self.metsr_client.generate_trip_between_roads(
+                vehicle_id, origin, route[-1], None
+            )
+        except METSRError as e:  # Scenic's error for objects it could not create
+            raise SimulationCreationError(f"could not create {obj}: {e}") from e
+        obj.route = route  # Roads to follow, for CARLA's autopilot
+
     def createObjectInCarla(self, obj: Object, update_velocity: bool = False) -> None:
         """
         Docstring for createObjectInCarla
@@ -512,7 +557,10 @@ class CosimSimulation(DrivingSimulation):
             self.spawn_ego(obj)
             self.carla_actors.add(obj)  # CARLA drives the ego from the start
         else:
-            self.createObjectInMetsr(obj)
+            if obj.placedByMetsr:
+                self.createBackgroundCarInMetsr(obj)
+            else:
+                self.createObjectInMetsr(obj)
             if self.count == 0:
                 self.metsr_client.tick()  # allow obj to enter road if possible
             obj.carla_actor_flag = False

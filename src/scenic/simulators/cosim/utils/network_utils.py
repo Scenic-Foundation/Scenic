@@ -8,10 +8,11 @@ import xml.etree.ElementTree as ET  # Parser for METS-R's SUMO XML map
 import carla
 
 from scenic.core.object_types import Object
-from scenic.domains.driving.roads import Lane
+from scenic.domains.driving.roads import Lane, LinearElement
 from scenic.simulators.carla.utils.utils import scenicToCarlaLocation
 from scenic.simulators.cosim.utils.global_route_planner import GlobalRoutePlanner
-from scenic.simulators.metsr.client import METSRClient
+from scenic.simulators.metsr.client import METSRClient, METSRError
+from scenic.simulators.metsr.utils import LaneMap
 
 
 @dataclass(frozen=True)  # Shared by every simulation of one simulator, so immutable
@@ -313,6 +314,27 @@ def generate_metsr_trajectory(metadata, trajectory):
             )
     # METS-R finds the way through intersections, and rejects routes which include them.
     return [road for road in roads if not road.startswith(":")]  # SUMO's junction IDs
+
+
+def getMetsrRoad(lane_map: LaneMap, element: LinearElement | int, role: str) -> str | None:
+    """Get the METS-R road of a car's origin or destination.
+
+    Args:
+        lane_map: The `LaneMap` of METS-R's map.
+        element: A road or lane of the Scenic network, or -1 for any road.
+        role: "origin" or "destination", for error messages.
+
+    Returns:
+        The ID of the METS-R road, or `None` for -1.
+    """
+    if isinstance(element, LinearElement):
+        road = lane_map.roadOf(element)
+        if road not in lane_map.roads:  # Not in METS-R's map, or a connector
+            raise METSRError(f"METS-R's map has no road for {role} {element}")
+        return road
+    if element == -1:
+        return None
+    raise METSRError(f"a background car's {role} must be a road, a lane or -1")
 
 
 def getRemainingLanes(obj: Object) -> list[Lane]:
