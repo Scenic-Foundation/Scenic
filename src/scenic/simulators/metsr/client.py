@@ -252,6 +252,16 @@ class METSRClient:
         records = reply["data"]  # One per car; empty if there are none
         return [r["vehicleId"] for r in records if r["isPrivate"]]  # No taxis or buses
 
+    def query_cosim_vehicle(self):
+        """Get the IDs of private vehicles on the roads and connectors of the co-simulator.
+
+        These are on roads handed over with `set_cosim_road`, or still on a connector
+        touching one, so METS-R no longer drives them.
+        """
+        reply = self._request("coSimVehicle")
+        records = reply["data"]
+        return [r["vehicleId"] for r in records if r["isPrivate"]]
+
     def set_cosim_road(self, id):
         """Hand roads over to the co-simulator, along with the connectors touching them.
 
