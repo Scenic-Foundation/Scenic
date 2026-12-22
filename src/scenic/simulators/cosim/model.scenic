@@ -59,6 +59,7 @@ class Car(Vehicle):
 
     origin: -1
     destination: -1
+    placedByMetsr: False  # Whether METS-R picks where the car starts
 
     def __init__(self, *args, **kwargs):
         super().__init__(*args, **kwargs)
@@ -143,6 +144,25 @@ class NPCCar(Car, MetsrDriver):
     """
     carla_actor_flag = False
     behavior: FollowRandomRoute()
+
+
+class BackgroundCar(NPCCar):
+    """An `NPCCar` which METS-R places at the start of a road outside the bubble.
+
+    Once placed, it is driven like any other `NPCCar`, and may enter the bubble.
+
+    Properties:
+        origin: A road or lane of a Scenic network to start on, or -1 for a random METS-R
+            road which is not co-simulated when the car is created. It cannot be the
+            road of the destination.
+        destination: A road or lane of a Scenic network, or -1 for a random road which the
+            car can reach from its origin.
+    """
+    placedByMetsr: True
+    # It has no position until METS-R places it.
+    position: Vector(0, 0, 0)
+    regionContainedIn: None
+    allowCollisions: True
 
 
 """
@@ -264,9 +284,9 @@ Scenarios:
 
 scenario GeneratePrivateTrip(origin, destination, name=None):
     if name != None:
-        new NPCCar with origin origin, with destination destination, with name name
+        new BackgroundCar with origin origin, with destination destination, with name name
     else:
-        new NPCCar with origin origin, with destination destination
+        new BackgroundCar with origin origin, with destination destination
     terminate after 1 steps
 
 
