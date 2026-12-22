@@ -2,7 +2,6 @@ import enum
 import math
 import os
 import random
-import warnings
 
 import pygame
 
@@ -455,29 +454,7 @@ class CosimSimulation(DrivingSimulation):
             carlaActor = self.carla_world.spawn_actor(blueprint, transform)
         except Exception as e:
             if obj not in self.bubble_spawn_queue:
-                print(f"Exception: {e}")
-                print(
-                    f"Failed to spawn actor {obj.name} in position: {transform.location}, and Scenic Pos {obj.position} with rot {rot}"
-                )
-                out, danger_veh = _utils.within_threshold_to(
-                    obj, self.carla_actors, verbose=True
-                )
-                veh_data = self._collect_metsr_vehicle_data([obj, danger_veh])
-                if out:
-                    print(f"Within thershold to: {out} with danger veh: {danger_veh}")
-                    print(
-                        f"Failed spawn was: {obj.name}, collision caused by: {danger_veh.name}"
-                    )
-                    print(f"Displaying Collision veh details")
-                    for veh in [obj, danger_veh]:
-                        print("Metsr rep ", *veh_data[veh].position[:2])  # Its x and y
-                        print(f"Scenic rep: {veh.position}")
-                else:
-                    print(f"No collision detected")
-                    print(veh_data[obj])
                 self.bubble_spawn_queue.add(obj)
-
-            assert carlaActor is not None, f"why?"
             return False
 
         obj.carlaActor = carlaActor
@@ -841,7 +818,6 @@ class CosimSimulation(DrivingSimulation):
             if (
                 obj is not self.ego and obj in self.completed_route
             ):  # The ego stays in CARLA
-                print(f"Removing obj: {obj.name} after completeing route")  # As before
                 self.remove_bubble_object(obj)  # Destroyed in CARLA
                 del segments[obj]  # No longer holds its road
         return segments  # For releasing roads
@@ -854,27 +830,21 @@ class CosimSimulation(DrivingSimulation):
         :type vehicle_data: dict[Object, VehicleState]
 
         Build the pose of each vehicle CARLA drives, as METSR2:
-            (1) Vehicles CARLA has removed, likely in a deadlock, leave the bubble
+            (1) A vehicle CARLA has removed, likely in a deadlock, ends the run
             (2) Vehicles CARLA is still spawning get no pose and keep the segment METSR has
 
         Returns the (vehicle, pose, handback) of each vehicle to update, and the segment of each vehicle still spawning
+
+        :raises RuntimeError: If CARLA has removed a vehicle it drives
         """
         updates = []  # (vehicle, pose, handback) of each vehicle to update, in order
         spawning = {}  # Segment METSR has each vehicle still spawning in CARLA on
-        for obj in list(self.carla_actors):  # Removed vehicles leave self.carla_actors
-            try:  # TODO clean up all this special handling as some of these cases are unneccesary
-                transform = (
-                    obj.carlaActor.get_transform()
-                )  # Where CARLA has the vehicle, in one call
-            except Exception as e:
-                print(f"Caught error {e}")
-                warnings.warn(
-                    f"Object {obj.name if hasattr(obj,'name') else obj} automatically removed by CARLA likely due to deadlock"
-                )
-                self.remove_bubble_object(obj, destroy=False)
-                print(f"Deadlocked vehicle: {obj.name} was removed")
-                continue
-                # raise ObjectMissingInSimulation(f"Unable to access object in simulation, if this issue persists try removing CARLA autopilot")
+        for obj in list(self.carla_actors):
+            if not obj.carlaActor.is_alive:
+                raise RuntimeError(f"CARLA actor {obj} is no longer alive")
+            transform = (
+                obj.carlaActor.get_transform()
+            )  # Where CARLA has the vehicle, in one call
             recorded = vehicle_data[
                 obj
             ].segment  # Road or connector METSR has it on, before this update
