@@ -43,25 +43,6 @@ def circle_aabb_intersects(cx, cy, radius, bounds) -> bool:
     return dx * dx + dy * dy <= radius * radius
 
 
-def within_threshold_to(object, cars, verbose=False) -> bool:
-    is_close = False
-    object_pos = np.array(object.position)
-    obj_distances = {}
-    danger_veh = None
-    min_dist = 1000
-    for car in cars:
-        if car != object:
-            dist = np.linalg.norm(np.array(car.position) - object_pos)
-            if dist < min_dist:
-                is_close = True
-                danger_veh = car
-                min_dist = dist
-            obj_distances[car.name] = dist
-    if verbose:
-        print(f"Min Distance for {object} was: {min(obj_distances.values())}")
-    return is_close, danger_veh
-
-
 def get_metsr_rotation(carla_yaw):
     """
     Invert carla_yaw = (bearing - 90) % 360
