@@ -49,6 +49,7 @@ except ImportError as e:
 # Frequency which METSR Vehicles states are updated at
 UPDATE_FREQUENCY = 5
 
+
 class DrivenBy(enum.Enum):
     """The simulator driving a car in a co-simulation."""
 
@@ -423,7 +424,12 @@ class CosimSimulation(DrivingSimulation):
                 )
             else:  # METS-R drives it
                 startTrip(
-                    self.metsr_client, vehicle_id, lane, remaining, route, None  # As above
+                    self.metsr_client,
+                    vehicle_id,
+                    lane,
+                    remaining,
+                    route,
+                    None,  # As above
                 )
         except METSRError as e:  # Scenic's error for objects it could not create
             raise SimulationCreationError(f"could not create {obj}: {e}") from e
@@ -690,7 +696,7 @@ class CosimSimulation(DrivingSimulation):
             if obj in self.obj_data_cache:
                 properties = self.getMetsrProperties(obj, properties)
             else:
-                properties = None # Pass updates on METSR controlled vehicles some steps
+                properties = None  # Pass updates on METSR controlled vehicles some steps
         return properties
 
     def getDrivingSimulator(self, obj: Object) -> DrivenBy:
@@ -1063,9 +1069,9 @@ class CosimSimulation(DrivingSimulation):
                         f"creating Obj: {obj} : METS-R properties were: "
                         f"{veh_data.position[:2]} with road: {veh_data.segment} "
                         f"at {self.count}"
-                    )  
-                    self.carla_actors.add(obj) 
-                    self.metsr_actors.discard(obj)  
+                    )
+                    self.carla_actors.add(obj)
+                    self.metsr_actors.discard(obj)
 
     def updateBoundaryVehicles(self, vehicle_data: dict) -> None:
         """Show the cars METS-R drives just past the bubble's exits in CARLA.
@@ -1155,7 +1161,6 @@ class CosimSimulation(DrivingSimulation):
         )  # Skip roads not recognized by metsr
         if not requested:  # No METSR road to ask for
             return []  # Nothing to hand over
-        print(f"Freezing roads: {requested}")  # As before, now one line per request
         blocked = self.metsr_client.set_cosim_road(
             requested
         )  # Roads METSR cannot hand over yet

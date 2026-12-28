@@ -1061,7 +1061,7 @@ class Road:
                     centerline = PolylineRegion(cleanChain(centerPoints))
                     lane = roadDomain.Lane(
                         uid=f"road{self.id_}_lane{nextID}",
-                        id = laneSection.openDriveID,
+                        id=laneSection.openDriveID,
                         polygon=ls.parent_lane_poly,
                         centerline=centerline,
                         leftEdge=leftEdge,
@@ -1117,7 +1117,7 @@ class Road:
             leftEdge, centerline, rightEdge = getEdges(forward=True)
             forwardGroup = roadDomain.LaneGroup(
                 uid=f"road{self.id_}_forward",
-                id = self.id_,
+                id=self.id_,
                 polygon=buffer_union(
                     (lane.polygon for lane in forwardLanes), tolerance=tolerance
                 ),
@@ -1139,7 +1139,7 @@ class Road:
             leftEdge, centerline, rightEdge = getEdges(forward=False)
             backwardGroup = roadDomain.LaneGroup(
                 uid=f"road{self.id_}_backward",
-                id = self.id_,
+                id=self.id_,
                 polygon=buffer_union(
                     (lane.polygon for lane in backwardLanes), tolerance=tolerance
                 ),

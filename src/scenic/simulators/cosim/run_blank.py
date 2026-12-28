@@ -11,8 +11,9 @@ from Scenic.src.scenic.simulators.metsr.util import (
     run_simulations_in_background,
 )
 
-
 # use case: python run_blank.py -r configs/run_cosim_blank.json -v
+
+
 def get_arguments(argv):
     parser = argparse.ArgumentParser(description="METS-R simulation")
     parser.add_argument(

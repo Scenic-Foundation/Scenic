@@ -55,7 +55,6 @@ class CarlaSimulator(DrivingSimulator):
                     self.world = self.client.generate_opendrive_world(odr_file.read())
             else:
                 raise RuntimeError("CARLA only supports OpenDrive maps")
-            
 
         if traffic_manager_port is None:
             traffic_manager_port = port + 6000
@@ -67,7 +66,7 @@ class CarlaSimulator(DrivingSimulator):
         settings.synchronous_mode = True
         self.timestep = timestep
         if timestep > 0.1:
-            settings.fixed_delta_seconds = .1 # NOTE: Should not exceed 0.1
+            settings.fixed_delta_seconds = 0.1  # NOTE: Should not exceed 0.1
         else:
             settings.fixed_delta_seconds = timestep
         self.world.apply_settings(settings)
@@ -79,7 +78,7 @@ class CarlaSimulator(DrivingSimulator):
         if bubble_size is not None:
             self.bubble_size = bubble_size
         else:
-            self.bubble_size=None
+            self.bubble_size = None
 
     def createSimulation(self, scene, *, timestep, **kwargs):
         if timestep is not None and timestep != self.timestep:
@@ -97,7 +96,7 @@ class CarlaSimulator(DrivingSimulator):
             self.record,
             self.scenario_number,
             timestep=self.timestep,
-            bubble_size = self.bubble_size,
+            bubble_size=self.bubble_size,
             **kwargs,
         )
 
@@ -113,7 +112,18 @@ class CarlaSimulator(DrivingSimulator):
 class CarlaSimulation(DrivingSimulation):
     providesOrientation = True
 
-    def __init__(self, scene, client, tm, render, record, scenario_number,timestep,bubble_size=None,**kwargs):
+    def __init__(
+        self,
+        scene,
+        client,
+        tm,
+        render,
+        record,
+        scenario_number,
+        timestep,
+        bubble_size=None,
+        **kwargs,
+    ):
         self.client = client
         self.world = self.client.get_world()
         self.current_frame = None
@@ -123,14 +133,16 @@ class CarlaSimulation(DrivingSimulation):
         self.render = render
         self.record = record
         self.scenario_number = scenario_number
-        self.cameraManager = None        
-        if timestep > .1:
-            self.sim_ticks_per = (int(round(timestep/.1)))
+        self.cameraManager = None
+        if timestep > 0.1:
+            self.sim_ticks_per = int(round(timestep / 0.1))
             assert math.isclose(self.sim_ticks_per, timestep / 0.1)
         else:
             self.sim_ticks_per = 1
-        self.timestep=timestep
-        print(f"Setting sim_ticks_per as: {self.sim_ticks_per} and timestep as: {timestep}")
+        self.timestep = timestep
+        print(
+            f"Setting sim_ticks_per as: {self.sim_ticks_per} and timestep as: {timestep}"
+        )
 
         if bubble_size is not None:
             self.bubble_size = bubble_size
@@ -139,7 +151,6 @@ class CarlaSimulation(DrivingSimulation):
             self.hybrid_physics = False
         self.total_spawned_actors = 0
         self.steps_taken = 0
-
 
         super().__init__(scene, timestep=timestep, **kwargs)
 
@@ -207,7 +218,6 @@ class CarlaSimulation(DrivingSimulation):
                     f"object {obj} cannot have a nonzero initial speed "
                     "(this is not yet possible in CARLA)"
                 )
-            
 
     def createObjectInSimulator(self, obj):
         # Extract blueprint
@@ -273,7 +283,7 @@ class CarlaSimulation(DrivingSimulation):
             obj.length = ex * 2 if ex > 0 else obj.length
             obj.height = ez * 2 if ez > 0 else obj.height
             carlaActor.apply_control(carla.VehicleControl(manual_gear_shift=True, gear=1))
-            if obj.behavior is None:# set Autopilot for CARLA TESTS 
+            if obj.behavior is None:  # set Autopilot for CARLA TESTS
                 carlaActor.set_autopilot(True, self.tm.get_port())
         elif isinstance(carlaActor, carla.Walker):
             carlaActor.apply_control(carla.WalkerControl())
@@ -354,15 +364,17 @@ class CarlaSimulation(DrivingSimulation):
             self.cameraManager.render(self.display)
             pygame.display.flip()
 
-        if self.steps_taken % 100== 0:
-            print(f"Total spawned actors at step: {self.steps_taken} spawned actors is: {self.total_spawned_actors}")
+        if self.steps_taken % 100 == 0:
+            print(
+                f"Total spawned actors at step: {self.steps_taken} spawned actors is: {self.total_spawned_actors}"
+            )
             print(f"Total objects: {len(self.objects)}")
 
     def getProperties(self, obj, properties):
         # Extract Carla properties
         if hasattr(obj, "carlaActor"):
             if obj.carlaActor is not None:
-                if obj.carlaActor.is_alive:    
+                if obj.carlaActor.is_alive:
                     carlaActor = obj.carlaActor
                     currTransform = carlaActor.get_transform()
                     currLoc = currTransform.location
@@ -379,7 +391,7 @@ class CarlaSimulation(DrivingSimulation):
                     orientation = utils.carlaToScenicOrientation(currRot)
                     # SANITY CHECk
                     # Check CARLA outputs for hybrid vrs non
-                    #   parentOrientation & currRot 
+                    #   parentOrientation & currRot
 
                     elevation = utils.carlaToScenicElevation(currLoc)
 
@@ -399,7 +411,7 @@ class CarlaSimulation(DrivingSimulation):
     def destroy(self):
         for obj in self.objects:
             if not hasattr(obj, "carlaActor"):
-                continue # Remove this later -- just for CoSim testing purposes
+                continue  # Remove this later -- just for CoSim testing purposes
             if obj.sensors:
                 for sensor in obj.sensors.values():
                     if sensor.carla_sensor is not None and sensor.carla_sensor.is_alive:

@@ -6,13 +6,13 @@ import functools
 import itertools
 import math
 import os
+import random
 import signal
 from subprocess import CalledProcessError
 import sys
 import typing
 import warnings
 import weakref
-import random
 
 import numpy
 import trimesh

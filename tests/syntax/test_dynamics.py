@@ -2292,6 +2292,7 @@ def test_record():
         (3, (6, 0, 0)),
     )
 
+
 def test_record_keys():
     scenario = compileScenic(
         """
@@ -2301,7 +2302,7 @@ def test_record_keys():
     )
     result = sampleResult(scenario, maxSteps=1)
     assert "record_0" in result.records
-    
+
 
 ## lastActions Property
 def test_lastActions():

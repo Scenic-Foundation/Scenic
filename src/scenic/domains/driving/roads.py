@@ -1336,7 +1336,14 @@ class Network:
         elem = self.findPointIn(point, self._nominalDirElems, reject)
         return elem.nominalDirectionsAt(point) if elem is not None else ()
 
-    def show(self, labelIncomingLanes=False, showCurbArrows=False, bubble_roads=None, ego_position=None, metsr_road_lines=None):
+    def show(
+        self,
+        labelIncomingLanes=False,
+        showCurbArrows=False,
+        bubble_roads=None,
+        ego_position=None,
+        metsr_road_lines=None,
+    ):
         """Render a schematic of the road network for debugging.
 
         If you call this function directly, you'll need to subsequently call
@@ -1347,17 +1354,17 @@ class Network:
                 intersections with their indices in ``incomingLanes``.
             showCurbArrows (bool): Whether to draw arrows along the curb to show orientation
         """
-        import matplotlib.pyplot as plt
         from matplotlib.patches import Circle
+        import matplotlib.pyplot as plt
 
         self.walkableRegion.show(plt, style="-", color="#00A0FF")
         self.shoulderRegion.show(plt, style="-", color="#606060")
         for road in self.roads:
             road.show(plt, style="r-")
             if road in bubble_roads:
-                color="black"
+                color = "black"
             else:
-                color="yellow"
+                color = "yellow"
             for lane in road.lanes:  # will loop only over lanes of main roads
                 lane.leftEdge.show(plt, style="r--")
                 lane.rightEdge.show(plt, style="r--")
@@ -1416,7 +1423,7 @@ class Network:
                     x, y, _ = lane.centerline[-1]
                     plt.plot([x], [y], "*b")
                     plt.annotate(str(i), (x, y))
-        
+
         ax = plt.gca()
         for attr in ["ego_circle", "ego_point"]:
             if hasattr(self, attr):
@@ -1428,25 +1435,13 @@ class Network:
         if ego_position:
             x, y = ego_position[:2]
 
-            self.ego_point, = plt.plot(
-                x, y,
-                marker='o',
-                color='#ff00ff',
-                markersize=10
-            )
+            (self.ego_point,) = plt.plot(x, y, marker="o", color="#ff00ff", markersize=10)
 
-            self.ego_circle = Circle((x, y), 100, fill=False, color='#ff00ff')
+            self.ego_circle = Circle((x, y), 100, fill=False, color="#ff00ff")
             ax.add_patch(self.ego_circle)
 
         self.road_points = [
-            plt.plot(
-                line[0], line[1],
-                marker='o',
-                color='#dfff00',
-                markersize=6
-            )[0]
+            plt.plot(line[0], line[1], marker="o", color="#dfff00", markersize=6)[0]
             for road in metsr_road_lines or []
             for line in road
         ]  #  point
-
-

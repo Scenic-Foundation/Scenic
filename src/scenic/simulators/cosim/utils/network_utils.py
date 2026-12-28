@@ -316,7 +316,9 @@ def generate_metsr_trajectory(metadata, trajectory):
     return [road for road in roads if not road.startswith(":")]  # SUMO's junction IDs
 
 
-def getMetsrRoad(lane_map: LaneMap, element: LinearElement | int, role: str) -> str | None:
+def getMetsrRoad(
+    lane_map: LaneMap, element: LinearElement | int, role: str
+) -> str | None:
     """Get the METS-R road of a car's origin or destination.
 
     Args:

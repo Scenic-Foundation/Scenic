@@ -689,7 +689,7 @@ def constructScenarioFrom(namespace, scenarioName=None):
         # extract any requirements and scan for relations used for pruning
         dynScenario._inherit(topLevelScenario)
         dynScenario._prepare(delayPreconditionCheck=True)
-        
+
     scenario = dynScenario._toScenario(namespace)
 
     # Prune infeasible parts of the space
