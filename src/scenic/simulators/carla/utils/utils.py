@@ -65,11 +65,11 @@ def carlaToScenicHeading(rot):
 
 
 def carlaToScenicAngularSpeed(vel):
-    return math.hypot(math.radians(vel.x), -math.radians(vel.y), math.radians(vel.y))
+    return math.hypot(math.radians(vel.x), -math.radians(vel.y), math.radians(vel.z))
 
 
 def carlaToScenicAngularVel(vel):
-    return Vector(math.radians(vel.x), -math.radians(vel.y), math.radians(vel.y))
+    return Vector(math.radians(vel.x), -math.radians(vel.y), math.radians(vel.z))
 
 
 _scenicToCarlaMap = {
