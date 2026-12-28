@@ -15,6 +15,20 @@ def connector_roads(lane_map):
     }
 
 
+def getBubbleSegments(connectors, controlled):
+    """Get the METS-R roads and connectors in the bubble, and the roads leading into it.
+
+    Args:
+        connectors: Ends of METS-R's connectors, from `connector_roads`.
+        controlled: Roads given to the co-simulator.
+    """
+    segments = set(controlled)
+    for connector, (source, target) in connectors.items():
+        if source in controlled or target in controlled:  # So METS-R gave it up too
+            segments.update((connector, source))
+    return sorted(segments)
+
+
 def is_road_leading_into_connector(connectors, segment, road):
     """Whether a road is the one leading into the METS-R connector a car is on, as METSR2.
 
@@ -88,10 +102,11 @@ def pose_lane(lane, controlled, is_ego):
 
 
 def getBoundaryCars(ids, vehicle_ids, carla_cars):
-    """Select the cars to show in CARLA as obstacles near the exits of the bubble.
+    """Select the cars METS-R drives in or near the bubble.
 
     Args:
-        ids: METS-R IDs of the cars it drives there, from `query_boundary_vehicle`.
+        ids: METS-R IDs of the cars there, from `query_boundary_vehicle` for the cars to
+            show in CARLA as obstacles, or `query_on_road_vehicles`.
         vehicle_ids: METS-R ID of each car.
         carla_cars: Cars driven by CARLA, which must not be given a second actor.
     """
