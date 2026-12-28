@@ -252,6 +252,16 @@ class METSRClient:
         records = reply["data"]  # One per car; empty if there are none
         return [r["vehicleId"] for r in records if r["isPrivate"]]  # No taxis or buses
 
+    def query_on_road_vehicles(self, id):
+        """Get the IDs of the private vehicles on the given roads and connectors."""
+        if not id:
+            return []
+        records = self._request("onRoadVehicles", data=list(id))["data"]
+        missing = [r["segmentId"] for r in records if r["status"] != "ok"]
+        if missing:
+            raise METSRError(f"METS-R has no roads or connectors with IDs {missing}")
+        return [vehicle for r in records for vehicle in r["privateVehicleIds"]]
+
     def query_cosim_vehicle(self):
         """Get the IDs of private vehicles on the roads and connectors of the co-simulator.
 
