@@ -1,11 +1,14 @@
 """Tests of the co-simulation interface which need neither CARLA nor METS-R running."""
 
 from collections.abc import Callable
+import math
+from types import SimpleNamespace
 
 import pytest
 
 try:
     from scenic.simulators.cosim.simulator import CosimSimulator
+    from scenic.simulators.metsr.utils import getMetsrCenter
 except ModuleNotFoundError:
     pytest.skip("carla or websockets package not installed", allow_module_level=True)
 
@@ -44,6 +47,21 @@ def test_simulator_import() -> None:
     from scenic.simulators.cosim import CosimSimulator
 
 
+@pytest.mark.parametrize("length", (4, 5))
+@pytest.mark.parametrize(
+    "bearing, ahead",  # Degrees clockwise from North, and the direction it points in
+    [(0, (0, 1)), (90, (1, 0)), (180, (0, -1))],
+)
+def test_metsr_center(length: float, bearing: float, ahead: tuple[int, int]) -> None:
+    """The center should be half a car behind METS-R's position, which is the front."""
+    state = SimpleNamespace(position=(10, 20, 3), bearing=bearing)  # Only what it reads
+    car = SimpleNamespace(length=length)  # Only what it reads
+    center, heading = getMetsrCenter(state, car)
+    expected = (10 - ahead[0] * length / 2, 20 - ahead[1] * length / 2, 3)
+    assert tuple(center) == pytest.approx(expected)
+    assert heading == pytest.approx(-math.radians(bearing))  # Counterclockwise
+
+
 def test_consistent_object_type(getAssetPath: Callable[[str], str]) -> None:
     code = (
         cosimHeader(getAssetPath)
@@ -55,6 +73,23 @@ def test_consistent_object_type(getAssetPath: Callable[[str], str]) -> None:
     )
     for _ in range(2):
         compileScenic(code, mode2D=True)
+
+
+def test_background_car_unplaced(getAssetPath: Callable[[str], str]) -> None:
+    """A scene with background cars should sample, with them at no position yet."""
+    code = (
+        cosimHeader(getAssetPath)
+        + """
+        ego = new EgoCar
+        new BackgroundCar
+        new BackgroundCar
+    """
+    )
+    scene = sampleScene(compileScenic(code, mode2D=True), maxIterations=1000)
+    ego, *cars = scene.objects
+    assert not ego.placedByMetsr
+    for car in cars:
+        assert car.placedByMetsr and car.position == (0, 0, 0)
 
 
 @pickle_test

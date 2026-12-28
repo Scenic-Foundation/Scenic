@@ -285,6 +285,17 @@ def test_cosim_vehicle_handback(client, simulator):
     assert not state.cosim_controlled and state.segment == after.segment  # Native
 
 
+def test_cosim_vehicle_followed(client, simulator):
+    road, path, after = route(simulator)  # Lanes of the route the vehicle will take
+    startOn(client, simulator, road, after.segment)  # Halfway along the first road
+    assert client.set_cosim_road([after.segment]) == []  # So it is never handed back
+    for lane in (road, path, after):  # Through the junction, all of it co-simulated
+        pose = poseOn(simulator, lane, 0.5, lane.segment)  # Halfway along this lane
+        assert client.teleport_cosim_vehicle([pose]) == [False]  # Still co-simulated
+        (state,) = client.query_vehicle([0])  # METS-R's updated record
+        assert state.cosim_controlled and state.segment == lane.segment  # Followed it
+
+
 def test_native_vehicle(client, simulator):
     road, path, after = route(simulator)  # Lanes of the route the vehicle will take
     startOn(client, simulator, road, after.segment)  # Halfway along the road

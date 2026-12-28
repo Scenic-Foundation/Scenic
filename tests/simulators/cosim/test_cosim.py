@@ -19,7 +19,7 @@ except ModuleNotFoundError:
     pytest.skip("carla or websockets package not installed", allow_module_level=True)
 
 from scenic.core.errors import InvalidScenarioError
-from scenic.core.simulators import Simulation
+from scenic.core.simulators import Simulation, SimulationCreationError
 from tests.utils import compileScenic, sampleScene
 
 HOST = "127.0.0.1"
@@ -35,6 +35,39 @@ NEAR_START = "(155.1, -70), facing 0 deg"
 
 # On a road about 240 m from the ego, heading away from it: outside its bubble.
 FAR_START = "(-78.64, -87.98), facing 90 deg"
+
+# Program lines shared by the background car tests: their lanes, and METS-R's view of a car.
+BACKGROUND = """
+from scenic.domains.driving.model import network
+
+def follow(lane, *roads):
+    lanes = [lane]
+    for road in roads:
+        turns = [m for m in lanes[-1].maneuvers if m.endLane.road.id == road]
+        lanes += [turns[0].connectingLane, turns[0].endLane]
+    return lanes
+
+# Roads 20 and 48 are inside the bubble; roads 39 and 0 are outside it.
+route = follow(network.laneAt(155.06 @ -43.91), 48, 39, 0)
+
+def metsrState(car):
+    sim = simulation()
+    return sim.metsr_client.query_vehicle([sim.getMetsrPrivateVehId(car)])[0]
+
+def metsrRoad(car):
+    segment = metsrState(car).segment
+    return segment if segment in simulation().valid_metsr_roads else None
+
+def backgroundRoads():
+    sim = simulation()
+    cars = [o for o in sim.objects if isinstance(o, BackgroundCar)]
+    ids = [sim.getMetsrPrivateVehId(c) for c in cars]
+    states = sim.metsr_client.query_vehicle(ids)
+    return {
+        i: s.queued_road or (s.segment if s.segment in sim.valid_metsr_roads else None)
+        for i, s in zip(ids, states)
+    }
+"""
 
 
 def isCarlaReachable(port: int) -> bool:
@@ -56,6 +89,15 @@ def isMetsrReachable(port: int) -> bool:
         return False
     client.close()  # METS-R accepts a single client at a time
     return True
+
+
+def visitedRoads(records: list) -> list:
+    """Get the METS-R roads in a car's ``(step, road)`` records, in order, without repeats."""
+    roads = []
+    for _, road in records:
+        if road is not None and (not roads or roads[-1] != road):
+            roads.append(road)
+    return roads
 
 
 @pytest.fixture(scope="module")
@@ -255,3 +297,146 @@ terminate after 400 steps
     assert "CARLA" in drivers  # It entered the bubble
     assert drivers[-1] == "METSR"  # It left the bubble
     assert records["InMetsr"]  # METS-R accepted the route, or the run would have failed
+
+
+def test_background_car_random_origin(simulate: Callable[..., Simulation]) -> None:
+    """A car with origin -1 should start outside the bubble, driven by METS-R."""
+    simulation = simulate(
+        BACKGROUND
+        + f"""
+ego = new EgoCar at {EGO_START}, with behavior WaitBehavior
+bg = new BackgroundCar
+record initial set(simulation().carla_control_roads) as CosimRoads
+record initial bg.route as Route
+record initial metsrState(bg).destination as MetsrDestination
+record initial bg.getDrivingSimulator().name as InitialDriver
+record initial bg.position as InitialPosition
+record final bg.position as FinalPosition
+record metsrRoad(bg) as Road
+terminate after 60 steps
+"""
+    )
+    records = simulation.result.records
+    visited = visitedRoads(records["Road"])
+    assert records["Route"] == [records["MetsrDestination"]]
+    assert visited and visited[0] not in records["CosimRoads"]
+    assert records["InitialDriver"] == "METSR"
+    assert records["InitialPosition"] != (0, 0, 0)
+    assert records["InitialPosition"].distanceTo(records["FinalPosition"]) > 2
+
+
+def test_background_car_given_trip(simulate: Callable[..., Simulation]) -> None:
+    """A car with a given origin and destination should drive between their roads."""
+    simulation = simulate(
+        BACKGROUND
+        + f"""
+ego = new EgoCar at {EGO_START}, with behavior WaitBehavior
+bg = new BackgroundCar with origin route[4], with destination route[6]
+record initial simulation().lane_map.roadOf(route[4]) as Origin
+record initial simulation().lane_map.roadOf(route[6]) as Destination
+record initial metsrState(bg).destination as MetsrDestination
+record metsrRoad(bg) as Road
+record final not metsrState(bg).has_trip as Arrived
+terminate when not metsrState(bg).has_trip
+terminate after 1200 steps
+"""
+    )
+    records = simulation.result.records
+    visited = visitedRoads(records["Road"])
+    assert visited and visited[0] == records["Origin"]
+    assert records["MetsrDestination"] == records["Destination"]
+    assert records["Arrived"]
+
+
+def test_background_car_cosimulated_origin(simulate: Callable[..., Simulation]) -> None:
+    """A given origin inside the bubble should end the creation of the car."""
+    with pytest.raises(SimulationCreationError, match="co-simulated"):
+        simulate(
+            BACKGROUND
+            + f"""
+ego = new EgoCar at {EGO_START}, with behavior WaitBehavior
+new BackgroundCar with origin route[0]
+terminate after 1 steps
+"""
+        )
+
+
+def test_background_car_same_origin_destination(
+    simulate: Callable[..., Simulation],
+) -> None:
+    """An origin on the destination road should end the creation of the car."""
+    with pytest.raises(SimulationCreationError, match="both road"):
+        simulate(
+            BACKGROUND
+            + f"""
+ego = new EgoCar at {EGO_START}, with behavior WaitBehavior
+new BackgroundCar with origin route[4], with destination route[4]
+terminate after 1 steps
+"""
+        )
+
+
+@pytest.mark.parametrize(
+    "origin, message",
+    [("2", "must be a road, a lane or -1"), ("route[1]", "has no road")],
+)
+def test_background_car_bad_origin(
+    simulate: Callable[..., Simulation], origin: str, message: str
+) -> None:
+    """A zone number or a connector as origin should end the creation of the car."""
+    with pytest.raises(SimulationCreationError, match=message):
+        simulate(
+            BACKGROUND
+            + f"""
+ego = new EgoCar at {EGO_START}, with behavior WaitBehavior
+new BackgroundCar with origin {origin}
+terminate after 1 steps
+"""
+        )
+
+
+def test_background_car_enters_bubble(simulate: Callable[..., Simulation]) -> None:
+    """A car whose route leads into the bubble should be driven by CARLA there."""
+    simulation = simulate(
+        BACKGROUND
+        + f"""
+ego = new EgoCar at {EGO_START}, with behavior WaitBehavior
+bg = new BackgroundCar with origin network.elements["road27_lane0"], with destination route[0]
+record bg.route as Route
+record metsrRoad(bg) as Road
+record bg.getDrivingSimulator().name as DrivenBy
+terminate when bg in simulation().completed_route
+terminate after 1200 steps
+"""
+    )
+    records = simulation.result.records
+    drivers = [driver for _, driver in records["DrivenBy"]]
+    assert "CARLA" in drivers
+    assert any(route for _, route in records["Route"])
+
+
+def test_background_car_stream(simulate: Callable[..., Simulation]) -> None:
+    """A stream should create background cars mid-run, each starting outside the bubble."""
+    simulation = simulate(
+        BACKGROUND
+        + f"""
+scenario Main():
+    setup:
+        ego = new EgoCar at {EGO_START}, with behavior WaitBehavior
+        record set(simulation().carla_control_roads) as CosimRoads
+        record backgroundRoads() as Cars
+    compose:
+        start = globalParameters.startTime
+        do ConstantTrafficStream(-1, -1, 20, start, start + 10) for 10 seconds
+"""
+    )
+    records = simulation.result.records
+    cosim = dict(records["CosimRoads"])
+    seen = {}
+    for step, cars in records["Cars"]:
+        for vid, road in cars.items():
+            if road is not None and vid not in seen:
+                seen[vid] = (step, road)
+    assert seen
+    for step, road in seen.values():
+        assert road not in cosim[step]

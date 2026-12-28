@@ -60,6 +60,17 @@ def test_boundary_cars(ids, carla_cars, expected):
     assert handoff_utils.getBoundaryCars(ids, vehicle_ids, carla_cars) == expected
 
 
+def test_bubble_segments():
+    connectors = {
+        "in": ("before", "a"),
+        "inside": ("a", "b"),
+        "out": ("b", "after"),
+        "far": ("after", "end"),
+    }
+    segments = handoff_utils.getBubbleSegments(connectors, {"a": True, "b": True})
+    assert segments == ["a", "b", "before", "in", "inside", "out"]
+
+
 @pytest.mark.parametrize(
     "half_height, box_center, expected",
     [
