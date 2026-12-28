@@ -2,6 +2,7 @@
 
 from dataclasses import dataclass
 import math
+from os import PathLike
 import xml.etree.ElementTree as ET
 
 import shapely
@@ -10,62 +11,51 @@ import shapely.geometry
 from scenic.core.geometry import normalizeAngle
 from scenic.core.object_types import Object
 from scenic.core.vectors import Vector
-from scenic.simulators.metsr.client import VehicleState
+from scenic.domains.driving.roads import LinearElement
+from scenic.simulators.metsr.client import METSRClient, VehicleState
 
 
-def scenicHeading(bearing):
+def scenicHeading(bearing: float) -> float:
     """Convert a METS-R bearing, in degrees clockwise from North, to a Scenic heading."""
     return -math.radians(bearing)
 
 
-def metsrBearing(heading):  # The opposite of scenicHeading
-    """Convert a Scenic heading to a METS-R bearing, in degrees clockwise from North."""  # As METS-R expects
-    return -math.degrees(
-        heading
-    )  # Scenic headings are radians counterclockwise from North
+def metsrBearing(heading: float) -> float:
+    """Convert a Scenic heading to a METS-R bearing, in degrees clockwise from North."""
+    return -math.degrees(heading)
 
 
-def frontOffset(obj):
+def frontOffset(obj: Object) -> Vector:
     """Get the offset from the center of an object to the point METS-R uses as its position.
 
-    This is the middle of its front, at road level. The offset is relative to the object, so it
-    stays the same as the object moves and turns.
+    This is the middle of its front, at road level, relative to the object's orientation.
     """
     return Vector(0, obj.length / 2, -obj.height / 2)
 
 
 def roadLevelFrontOffset(obj: Object) -> Vector:
-    """Get the offset from a car's dynamic position to the point METS-R uses.
+    """Get the `frontOffset` of a car whose position is at road level.
 
-    During a simulation, the position is the car's center in x and y, at road level as in
-    the CARLA interface. METS-R uses the middle of its front, also at road level.
+    In a co-simulation, positions are at road level once it starts, as in the CARLA interface.
     """
     return Vector(0, obj.length / 2, 0)
 
 
-def scenicToMETSR(position, heading, offset):
+def scenicToMETSR(position: Vector, heading: float, offset: Vector) -> Vector:
     """Convert the Scenic position of an object to METS-R's, given its `frontOffset`."""
     return position + offset.rotatedBy(heading)
 
 
-def metsrToScenic(position, heading, offset):
+def metsrToScenic(position: Vector, heading: float, offset: Vector) -> Vector:
     """Convert the METS-R position of an object to Scenic's, given its `frontOffset`."""
     return position - offset.rotatedBy(heading)
 
 
 def getMetsrCenter(state: VehicleState, obj: Object) -> tuple[Vector, float]:
-    """Get the Scenic position and heading of a car from its state in METS-R.
-
-    Args:
-        state: METS-R's state of the car.
-        obj: The car, for its length.
-
-    Returns:
-        The center of the car, at road level, and its heading.
-    """
-    x, y, z = state.position  # Front of the car, in METS-R
-    front = Vector(x, y, z if z is not None else 0)  # Road level if z is unknown
-    heading = math.radians(-state.bearing)  # As a Scenic heading
+    """Get the Scenic position, at road level, and heading of a car from its METS-R state."""
+    x, y, z = state.position
+    front = Vector(x, y, z if z is not None else 0)
+    heading = math.radians(-state.bearing)
     return metsrToScenic(front, heading, roadLevelFrontOffset(obj)), heading
 
 
@@ -84,15 +74,15 @@ class METSRLane:
     centerline: shapely.geometry.LineString
 
 
-def readRoadIDs(xml_map):
+def readRoadIDs(xml_map: str | PathLike) -> dict[str, set[str]]:
     """Read which METS-R roads correspond to each lane of the OpenDRIVE map.
 
     Args:
         xml_map: Path to the SUMO network (``.net.xml``) which METS-R is using.
 
     Returns:
-        A dictionary from IDs of the form ``{road}_{lane}``, as in OpenDRIVE, to sets of IDs of
-        METS-R roads. There can be several, since long roads may have been split.
+        The METS-R roads of each OpenDRIVE lane, whose key is ``{road}_{lane}``. There can be
+        several, since long roads may have been split.
     """
     roads = {}
     for edge in ET.parse(xml_map).iterfind("edge"):
@@ -117,7 +107,9 @@ class LaneMap:
     # intersections, parts of which are not on any METS-R path.
     MAX_DISTANCE = 6
 
-    def __init__(self, client, xml_map=None):
+    def __init__(
+        self, client: METSRClient, xml_map: str | PathLike | None = None
+    ) -> None:
         self.road_ids = readRoadIDs(xml_map) if xml_map else None
         ids = client.query_road()
         self.roads = ids["roadIds"]
@@ -164,25 +156,22 @@ class LaneMap:
                 self.lanes.append(lane)
             remaining, index = [record["segmentId"] for record in records], index + 1
 
-        # Spatial index, so that we don't have to check every lane to find those near a point.
         self.index = shapely.STRtree([lane.centerline for lane in self.lanes])
 
-    def laneAt(self, position, heading):
-        """Find the `METSRLane` at a position, or `None` if there is no lane near it.
+    def laneAt(self, position: Vector, heading: float) -> METSRLane | None:
+        """Find the lane at a position, if there is one near it.
 
         Where one lane ends and another starts, pick the one starting. If there are still
-        several, as in intersections or when one road passes over another, pick that whose
-        direction is closest to the given heading.
+        several, as in intersections, pick that whose direction is closest to the heading.
         """
         point = shapely.geometry.Point(position.x, position.y)
 
-        def badness(lane):
+        def badness(lane: METSRLane) -> tuple[float, ...]:
             distance = lane.centerline.distance(point)
             if distance > self.LANE_RADIUS:
                 return (1, distance)
             # Whether the position is at or past the end of the lane, as in `locate`
             ended = lane.centerline.project(point) >= lane.centerline.length
-            # How far the lane's direction is from the given heading, in radians
             error = abs(normalizeAngle(self.headingAt(lane, position) - heading))
             # Nearby lanes can have slightly different headings: then use the distance.
             # Paths starting at the same point are equally near: then use the exact heading.
@@ -191,7 +180,7 @@ class LaneMap:
         nearby = self.index.query(point, predicate="dwithin", distance=self.MAX_DISTANCE)
         return min((self.lanes[i] for i in sorted(nearby)), key=badness, default=None)
 
-    def headingAt(self, lane, position):
+    def headingAt(self, lane: METSRLane, position: Vector) -> float:
         """Get the Scenic heading of a lane at the point on it closest to a position."""
         line = lane.centerline
         along = line.project(shapely.geometry.Point(position.x, position.y))
@@ -199,12 +188,12 @@ class LaneMap:
         end = line.interpolate(along + 0.1)
         return -math.atan2(end.x - start.x, end.y - start.y)
 
-    def locate(self, position, lane):
+    def locate(self, position: Vector, lane: METSRLane) -> list[tuple[METSRLane, float]]:
         """Find where a position is on a lane, or on those it leads to if it is past the end.
 
         Returns:
-            A list of pairs of a `METSRLane` and the remaining distance to its end, as measured
-            by METS-R. There can be several if the position is in an intersection.
+            Each lane the position may be on, with the distance to its end as measured by
+            METS-R. There can be several if the position is in an intersection.
         """
         line = lane.centerline
         along = line.project(shapely.geometry.Point(position.x, position.y))
@@ -216,7 +205,7 @@ class LaneMap:
             for location in self.locate(position, following)
         ]
 
-    def lanesAfter(self, lane):
+    def lanesAfter(self, lane: METSRLane) -> list[METSRLane]:
         """Get the lanes which a vehicle can continue onto at the end of a lane."""
         end = (lane.target_road, lane.target_lane)
         if lane.in_intersection:
@@ -227,12 +216,8 @@ class LaneMap:
             if l.in_intersection and (l.source_road, l.source_lane) == end
         ]
 
-    def roadOf(self, element):
-        """Find the METS-R road corresponding to a road, lane, etc. of a Scenic network.
-
-        Returns:
-            The ID of the road, or `None` if METS-R doesn't have the road.
-        """
+    def roadOf(self, element: LinearElement) -> str | None:
+        """Find the METS-R road corresponding to an element of a Scenic network, if any."""
         if self.road_ids is None:
             raise ValueError(
                 "the xml_map parameter is needed to use roads as destinations"
@@ -249,5 +234,5 @@ class LaneMap:
         return None
 
     @staticmethod
-    def _makeLine(points):
+    def _makeLine(points: list[list[float]]) -> shapely.geometry.LineString:
         return shapely.geometry.LineString([(x, y) for x, y, _ in points])
