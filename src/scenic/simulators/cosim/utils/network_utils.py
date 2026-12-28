@@ -402,10 +402,19 @@ def generate_carla_trajectory(
     )  # convert METS-R points to CARLA
     target_end = carla.Location(target_end[0], -target_end[1], 0)
 
-    route = planner.trace_route(target_start, target_end)
-
-    locations = [wp.transform.location for wp, _ in route]
-    return locations
+    waypoints = [wp for wp, _ in planner.trace_route(target_start, target_end)]
+    # Only the end of each road: with points inside junctions, or several on a road,
+    # CARLA's autopilot can take the wrong exit of a junction.
+    ends = [
+        wp
+        for wp, following in zip(waypoints, waypoints[1:] + [None])
+        if not wp.is_junction
+        and (
+            following is None or following.is_junction or following.road_id != wp.road_id
+        )
+    ]
+    # A path entirely inside a junction has no such point: keep all of its points.
+    return [wp.transform.location for wp in ends or waypoints]
 
 
 def repair_mapping(metadata, road_ids, bubble_road_ids, scenic_roads_by_id):
