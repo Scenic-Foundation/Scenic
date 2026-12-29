@@ -1065,7 +1065,6 @@ class CosimSimulation(DrivingSimulation):
         for key in keys:
             assert key in self.carla_control_roads, "Attempted to release non frozen lane"
         requested = sorted(key for key in keys if key in self.valid_metsr_roads)
-        print(f"Freezing roads: {requested}")
         if not requested:
             return
         blocked = self.metsr_client.release_cosim_road(requested)

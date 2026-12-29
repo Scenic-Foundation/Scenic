@@ -35,6 +35,7 @@ simulator METSRSimulator(
 _DAY_MOD = 24*60*60
 
 def currentTOD():
+    """Get the time of day, in seconds since midnight."""
     return (simulation().currentTime * simulation().timestep + globalParameters.startTime)%_DAY_MOD
 
 class PrivateCar:
@@ -43,11 +44,10 @@ class PrivateCar:
     .. note::
 
         METS-R only allows cars on the centerlines of lanes, so the center of the car is placed
-        on the closest centerline to its :prop:`position`, facing along the lane.
+        on the closest centerline to its :prop:`position`, facing along the lane. Where lanes
+        overlap, e.g. in intersections, the car's :prop:`heading` is used to choose one.
 
-    Where lanes overlap, e.g. in intersections, the car's :prop:`heading` is used to choose
-    between them. To start on a road of a Scenic network, use
-    :scenic:`new PrivateCar on {road}`.
+    To start on a road of a Scenic network, use :scenic:`new PrivateCar on {road}`.
 
     Properties:
         origin: If not `None`, the car instead starts on a road chosen by METS-R in the zone
@@ -55,21 +55,22 @@ class PrivateCar:
         destination: A road or lane of a Scenic network (which requires the ``xml_map`` global
             parameter), or -1 for a random road which the car can reach. If the car has an
             origin zone, this must instead be a zone as above.
-        width: The default width is 2 meters, as in the driving domain.
-        length: The default length is 4.5 meters, as in the driving domain.
     """
     origin: None
     destination: -1
+    # The dimensions of the driving domain's cars
     width: 2
     length: 4.5
 
     # Cars with an origin zone don't have a position until METS-R gives them one.
     allowCollisions: self.origin is not None
 
-# In the scenarios below, origins and destinations can be either zones or parts of a Scenic
-# network. In the latter case, cars start at random positions within the origin.
-
 scenario GeneratePrivateTrip(origin, destination):
+    """Create one `PrivateCar`.
+
+    In this and the scenarios below, origins and destinations can be either zones or parts
+    of a Scenic network. In the latter case, cars start at random positions in the origin.
+    """
     if isinstance(origin, Region):
         new PrivateCar on origin, with destination destination
     else:
@@ -77,6 +78,7 @@ scenario GeneratePrivateTrip(origin, destination):
     terminate after 1 steps
 
 scenario TrafficStream(origin, destination, traffic_flow):
+    """Create cars at random at the rate of a `TrafficFlow`, at most one per step."""
     compose:
         while True:
             raw_prob_spawn = traffic_flow.expected_vehs(
@@ -90,17 +92,30 @@ scenario TrafficStream(origin, destination, traffic_flow):
                 wait
 
 scenario ConstantTrafficStream(origin, destination, num_vehicles, stime=None, etime=None):
+    """Create about ``num_vehicles`` cars at a constant rate between two times.
+
+    Times are in seconds since midnight; by default, the stream lasts all day.
+    """
     compose:
         tf = ConstantTrafficFlow(num_vehicles, stime, etime)
         do TrafficStream(origin, destination, tf)
 
 scenario NormalTrafficStream(origin, destination, num_vehicles, peak_time, stddev):
+    """Create about ``num_vehicles`` cars, at a rate normally distributed around a time.
+
+    ``peak_time`` is in seconds since midnight, and ``stddev`` in seconds.
+    """
     compose:
         tf = NormalTrafficFlow(num_vehicles, peak_time, stddev)
         do TrafficStream(origin, destination, tf)
 
-scenario CommuterTrafficStream(origin, destination, num_vehicles, 
+scenario CommuterTrafficStream(origin, destination, num_vehicles,
     peak_time_1, peak_time_2, stddev):
+    """Create a `NormalTrafficStream` in each direction between two places.
+
+    Each has ``num_vehicles`` cars. The one from ``origin`` to ``destination`` peaks at
+    ``peak_time_1``, and the one back at ``peak_time_2``.
+    """
     compose:
         tf1 = NormalTrafficFlow(num_vehicles, peak_time_1, stddev)
         tf2 = NormalTrafficFlow(num_vehicles, peak_time_2, stddev)
