@@ -36,7 +36,8 @@ def frontOffset(obj: Object) -> Vector:
 def roadLevelFrontOffset(obj: Object) -> Vector:
     """Get the `frontOffset` of a car whose position is at road level.
 
-    In a co-simulation, positions are at road level once it starts, as in the CARLA interface.
+    In a co-simulation, positions are at road level once it starts, as in the CARLA
+    interface.
     """
     return Vector(0, obj.length / 2, 0)
 
@@ -52,7 +53,7 @@ def metsrToScenic(position: Vector, heading: float, offset: Vector) -> Vector:
 
 
 def getMetsrCenter(state: VehicleState, obj: Object) -> tuple[Vector, float]:
-    """Get the Scenic position, at road level, and heading of a car from its METS-R state."""
+    """Get the Scenic position, at road level, and heading of a car METS-R has."""
     x, y, z = state.position
     front = Vector(x, y, z if z is not None else 0)
     heading = math.radians(-state.bearing)
@@ -81,8 +82,8 @@ def readRoadIDs(xml_map: str | PathLike) -> dict[str, set[str]]:
         xml_map: Path to the SUMO network (``.net.xml``) which METS-R is using.
 
     Returns:
-        The METS-R roads of each OpenDRIVE lane, whose key is ``{road}_{lane}``. There can be
-        several, since long roads may have been split.
+        The METS-R roads of each OpenDRIVE lane, whose key is ``{road}_{lane}``. There can
+        be several, since long roads may have been split.
     """
     roads = {}
     for edge in ET.parse(xml_map).iterfind("edge"):
@@ -217,7 +218,7 @@ class LaneMap:
         ]
 
     def roadOf(self, element: LinearElement) -> str | None:
-        """Find the METS-R road corresponding to an element of a Scenic network, if any."""
+        """Find the METS-R road of an element of a Scenic network, if it has one."""
         if self.road_ids is None:
             raise ValueError(
                 "the xml_map parameter is needed to use roads as destinations"

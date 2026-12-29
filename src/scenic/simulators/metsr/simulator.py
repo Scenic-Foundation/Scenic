@@ -126,7 +126,7 @@ class METSRSimulation(Simulation):
         return vehicle_id
 
     def createInZone(self, obj: Object) -> int:
-        """Create a car on a road METS-R picks in its origin zone, returning its METS-R ID."""
+        """Create a car on a road METS-R picks in its zone, returning its METS-R ID."""
         if obj.position != Vector(0, 0, 0):
             raise METSRError("a car cannot have both an origin zone and a position")
         if isinstance(obj.destination, NetworkElement):

@@ -1,4 +1,5 @@
-from scenic.core.simulators import Action
+from scenic.core.object_types import Object
+from scenic.core.simulators import Action, Simulation
 from scenic.domains.driving.roads import LaneSection
 import scenic.simulators.carla.actions as _carla_actions  # Underscore: not star-exported
 from scenic.simulators.carla.model import Vehicle
@@ -10,34 +11,30 @@ class MetsrDriver:
 
 
 class CoSimAction:
-    """Mixin identifying actions a car can take while METS-R drives it.
-
-    A car outside the bubble can take only these actions: see `Car.canTakeActions`.
-    """
+    """Mixin for the only actions a car can take while METS-R drives it."""
 
 
 class FollowTrajectory(Action, CoSimAction):
-    """Generate valid trajectory from scenic lanes"""
+    """Set the lanes a car follows, in both simulators."""
 
-    def __init__(self, trajectory: list[LaneSection] | None):
+    def __init__(self, trajectory: list[LaneSection] | None) -> None:
         self.trajectory = trajectory
 
-    def canBeTakenBy(self, agent):
+    def canBeTakenBy(self, agent: Object) -> bool:
         return isinstance(agent, Vehicle)
 
-    def applyTo(self, obj, sim):
+    def applyTo(self, obj: Object, sim: Simulation) -> None:
         obj.setTrajectory(self.trajectory)
 
 
 class SetAutopilotAction(_carla_actions.SetAutopilotAction, CoSimAction):
-    """Enable or disable autopilot, with CARLA's optional Traffic Manager settings.
+    """Enable or disable autopilot, with the same arguments as CARLA's action.
 
-    Takes the same arguments as CARLA's `SetAutopilotAction`. Inside the bubble, CARLA's
-    autopilot drives the car with these settings. Outside it, METS-R drives the car with
-    its own model, and the settings are kept until CARLA drives it.
+    While METS-R drives the car it uses its own model, and the settings are kept until
+    CARLA drives the car.
     """
 
-    def applyTo(self, obj, sim):
+    def applyTo(self, obj: Object, sim: Simulation) -> None:
         obj.setAutopilot(self)
 
 
@@ -47,14 +44,14 @@ class SetAccelerationAction(Action, CoSimAction):
     Takes effect while the car's autopilot is off.
     """
 
-    def __init__(self, acceleration: float):
+    def __init__(self, acceleration: float) -> None:
         self.acceleration = acceleration
 
-    def canBeTakenBy(self, agent) -> bool:
+    def canBeTakenBy(self, agent: Object) -> bool:
         return (
             isinstance(agent, MetsrDriver)
             and agent.getDrivingSimulator() is DrivenBy.METSR
         )
 
-    def applyTo(self, obj, sim):
+    def applyTo(self, obj: Object, sim: Simulation) -> None:
         obj.setAcceleration(self.acceleration)

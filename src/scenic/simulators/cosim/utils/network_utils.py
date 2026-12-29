@@ -1,337 +1,276 @@
-"""METS-R network metadata and Scenic-to-METS-R road mappings for co-simulation."""  # Ported from METSR2's metsr/network_utils.py
+"""METS-R network metadata and Scenic-to-METS-R road mappings for co-simulation."""
 
-from collections.abc import Mapping  # Read-only mapping type for the metadata fields
-from dataclasses import dataclass, field  # Frozen container for the metadata
-from types import MappingProxyType  # Read-only views, so runs cannot change shared data
-import xml.etree.ElementTree as ET  # Parser for METS-R's SUMO XML map
+from collections.abc import Mapping
+from dataclasses import dataclass, field
+from os import PathLike
+from types import MappingProxyType
+import xml.etree.ElementTree as ET
 
 import carla
 
 from scenic.core.object_types import Object
-from scenic.domains.driving.roads import Lane, LinearElement
+from scenic.domains.driving.roads import Lane, LinearElement, Road
 from scenic.simulators.carla.utils.utils import scenicToCarlaLocation
 from scenic.simulators.cosim.utils.global_route_planner import GlobalRoutePlanner
 from scenic.simulators.metsr.client import METSRClient, METSRError
 from scenic.simulators.metsr.utils import LaneMap
 
 
-@dataclass(frozen=True)  # Shared by every simulation of one simulator, so immutable
+@dataclass(frozen=True)
 class NetworkMetadata:
-    """Copied, immutable mappings and derived indexes shared between runs."""
+    """Immutable mappings between Scenic, SUMO and METS-R IDs, shared between runs.
 
-    lane_mapping: Mapping[str, tuple[str, ...]] = field(
-        default_factory=dict
-    )  # Scenic lane key -> SUMO lanes
-    lane_indices: Mapping[str, int] | None = field(
-        default_factory=dict
-    )  # SUMO lane -> METS-R lane index
-    internal_lane_connections: Mapping[str, tuple[tuple[str, str], ...]] = (
-        field(  # Junction lane ->
-            default_factory=dict  # (incoming lane, outgoing lane) pairs
-        )
-    )
-    internal_edge_connections: Mapping[str, tuple[tuple[str, str], ...]] = (
-        field(  # Junction edge ->
-            default_factory=dict  # (incoming lane, outgoing lane) pairs
-        )
-    )
-    signal_mapping: Mapping[str, tuple[str, ...]] = field(
-        default_factory=dict
-    )  # Signal link -> SUMO lanes
-    carla_keys_by_lane: Mapping[str, frozenset[str]] = field(
-        init=False
-    )  # SUMO lane -> Scenic lane keys
-    roads_by_scenic: Mapping[str, frozenset[str]] = field(
-        init=False
-    )  # Scenic road -> METS-R roads
-    scenic_roads_by_native: Mapping[str, tuple[str, ...]] = field(
-        init=False
-    )  # METS-R road -> Scenic roads
+    Scenic lanes have keys of the form ``{road}_{lane}``, as in OpenDRIVE.
+    """
 
-    def __post_init__(self):
-        # Copy nested inputs so callers cannot mutate metadata shared by runs.
-        for name in ("lane_mapping", "signal_mapping"):  # Mappings of ID lists
-            object.__setattr__(  # Frozen dataclass, so set through object
-                self,  # On this metadata
-                name,  # The field being copied
-                MappingProxyType(  # As a read-only view
-                    {
-                        key: tuple(values) for key, values in getattr(self, name).items()
-                    }  # Lists become tuples
+    #: SUMO lanes of each Scenic lane.
+    lane_mapping: Mapping[str, tuple[str, ...]] = field(default_factory=dict)
+    #: METS-R's lane index of each SUMO lane.
+    lane_indices: Mapping[str, int] | None = field(default_factory=dict)
+    #: Pairs of SUMO lanes (incoming, outgoing) which each junction lane connects.
+    internal_lane_connections: Mapping[str, tuple[tuple[str, str], ...]] = field(
+        default_factory=dict
+    )
+    #: The same for each junction edge.
+    internal_edge_connections: Mapping[str, tuple[tuple[str, str], ...]] = field(
+        default_factory=dict
+    )
+    #: SUMO lanes of each signal link, whose key is ``{traffic light}_{link}``.
+    signal_mapping: Mapping[str, tuple[str, ...]] = field(default_factory=dict)
+    #: Scenic lanes of each SUMO lane.
+    carla_keys_by_lane: Mapping[str, frozenset[str]] = field(init=False)
+    #: METS-R roads of each Scenic road.
+    roads_by_scenic: Mapping[str, frozenset[str]] = field(init=False)
+    #: Scenic roads of each METS-R road.
+    scenic_roads_by_native: Mapping[str, tuple[str, ...]] = field(init=False)
+
+    def __post_init__(self) -> None:
+        # Copy nested inputs so callers cannot mutate metadata shared by runs. The
+        # dataclass is frozen, so attributes have to be set through object.
+        for name in ("lane_mapping", "signal_mapping"):
+            object.__setattr__(
+                self,
+                name,
+                MappingProxyType(
+                    {key: tuple(values) for key, values in getattr(self, name).items()}
                 ),
             )
         for name in (
             "internal_lane_connections",
             "internal_edge_connections",
-        ):  # Mappings of pairs
-            object.__setattr__(  # Frozen dataclass, so set through object
-                self,  # On this metadata
-                name,  # The field being copied
-                MappingProxyType(  # As a read-only view
+        ):
+            object.__setattr__(
+                self,
+                name,
+                MappingProxyType(
                     {
-                        key: tuple(
-                            tuple(pair) for pair in values
-                        )  # Each pair becomes a tuple
-                        for key, values in getattr(self, name).items()  # For every entry
+                        key: tuple(tuple(pair) for pair in values)
+                        for key, values in getattr(self, name).items()
                     }
                 ),
             )
-        if self.lane_indices is not None:  # None marks metadata without lane indices
-            object.__setattr__(  # Frozen dataclass, so set through object
+        if self.lane_indices is not None:
+            object.__setattr__(
                 self,
                 "lane_indices",
-                MappingProxyType(dict(self.lane_indices)),  # Read-only copy
+                MappingProxyType(dict(self.lane_indices)),
             )
-        forward, reverse = build_road_mappings(
-            self.lane_mapping
-        )  # Road mappings both ways
-        object.__setattr__(  # Frozen dataclass, so set through object
-            self,  # On this metadata
-            "roads_by_scenic",  # Scenic road -> METS-R roads
-            MappingProxyType(
-                {key: frozenset(values) for key, values in forward.items()}
-            ),  # Read-only
+        forward, reverse = build_road_mappings(self.lane_mapping)
+        object.__setattr__(
+            self,
+            "roads_by_scenic",
+            MappingProxyType({key: frozenset(values) for key, values in forward.items()}),
         )
-        object.__setattr__(  # Frozen dataclass, so set through object
-            self,  # On this metadata
-            "scenic_roads_by_native",  # METS-R road -> Scenic roads
-            MappingProxyType(
-                {key: tuple(values) for key, values in reverse.items()}
-            ),  # Read-only
+        object.__setattr__(
+            self,
+            "scenic_roads_by_native",
+            MappingProxyType({key: tuple(values) for key, values in reverse.items()}),
         )
-        lane_keys = {}  # SUMO lane -> Scenic lane keys, being built
-        for carla_key, native_lanes in self.lane_mapping.items():  # Each Scenic lane key
-            for lane in native_lanes:  # Each SUMO lane it maps to
-                lane_keys.setdefault(str(lane), set()).add(
-                    str(carla_key)
-                )  # Record the reverse link
-        object.__setattr__(  # Frozen dataclass, so set through object
-            self,  # On this metadata
-            "carla_keys_by_lane",  # SUMO lane -> Scenic lane keys
-            MappingProxyType(  # As a read-only view
-                {
-                    key: frozenset(values) for key, values in lane_keys.items()
-                }  # Sets become frozensets
+        lane_keys = {}
+        for carla_key, native_lanes in self.lane_mapping.items():
+            for lane in native_lanes:
+                lane_keys.setdefault(str(lane), set()).add(str(carla_key))
+        object.__setattr__(
+            self,
+            "carla_keys_by_lane",
+            MappingProxyType(
+                {key: frozenset(values) for key, values in lane_keys.items()}
             ),
         )
 
-    def __reduce__(self):
-        # Mapping proxies are immutable but cannot be pickled directly. Rebuild
-        # from source mappings so deserialization also recreates derived indexes.
-        return type(self), (  # Recreate through the constructor
-            dict(self.lane_mapping),  # From the lane mapping
-            (
-                None if self.lane_indices is None else dict(self.lane_indices)
-            ),  # The lane indices
-            dict(self.internal_lane_connections),  # The junction lane pairs
-            dict(self.internal_edge_connections),  # The junction edge pairs
-            dict(self.signal_mapping),  # And the signal mapping
+    def __reduce__(self) -> tuple:
+        # Mapping proxies cannot be pickled, so rebuild from the source mappings.
+        return type(self), (
+            dict(self.lane_mapping),
+            (None if self.lane_indices is None else dict(self.lane_indices)),
+            dict(self.internal_lane_connections),
+            dict(self.internal_edge_connections),
+            dict(self.signal_mapping),
         )
 
 
-def load_network_metadata(xml_path):
-    """Parse one SUMO XML file into the mappings used by METS-R integration.
+def load_network_metadata(xml_path: str | PathLike) -> NetworkMetadata:
+    """Read the metadata of the SUMO network which METS-R is using.
 
-    Raw SUMO lane suffixes and connection indices differ from METS-R's compact
-    lane indices: shoulders are removed before the remaining lanes are sorted.
-    Internal edges are resolved from their XML membership, not their ID syntax.
+    METS-R's lane indices differ from SUMO's: they count only driving lanes.
     """
-    root = ET.parse(xml_path).getroot()  # Root element of the SUMO map
-    lane_mapping = {}  # Scenic lane key -> SUMO lanes
-    lane_indices = {}  # SUMO lane -> METS-R lane index
-    internal_lane_connections = {}  # Junction lane -> lane pairs
-    internal_edge_connections = {}  # Junction edge -> lane pairs
-    signal_mapping = {}  # Signal link -> SUMO lanes
-    lane_by_road_and_index = {}  # (road, raw SUMO index) -> SUMO lane
-    internal_edge_by_lane = {}  # Junction lane -> its junction edge
+    root = ET.parse(xml_path).getroot()
+    lane_mapping = {}
+    lane_indices = {}
+    internal_lane_connections = {}
+    internal_edge_connections = {}
+    signal_mapping = {}
+    lane_by_road_and_index = {}
+    internal_edge_by_lane = {}
 
-    for edge in root.iterfind("edge"):  # Every SUMO edge (road or junction edge)
-        road_id = edge.get("id")  # Its ID
-        lanes = edge.findall("lane")  # Its lanes
-        for lane in lanes:  # Each lane
-            lane_id = lane.get("id")  # Its SUMO ID
-            for param in lane.findall("param"):  # Its parameters
-                if param.get("key") == "origId":  # The Scenic lanes it came from
-                    for original_id in param.get(
-                        "value", ""
-                    ).split():  # Each Scenic lane key
-                        lane_mapping.setdefault(original_id, []).append(
-                            lane_id
-                        )  # Map it to this lane
-            if (
-                road_id and road_id.startswith(":") and lane_id
-            ):  # A lane of a junction edge
-                internal_edge_by_lane[lane_id] = (
-                    road_id  # Remember which edge it belongs to
-                )
+    for edge in root.iterfind("edge"):
+        road_id = edge.get("id")
+        lanes = edge.findall("lane")
+        for lane in lanes:
+            lane_id = lane.get("id")
+            for param in lane.findall("param"):
+                if param.get("key") == "origId":
+                    for original_id in param.get("value", "").split():
+                        lane_mapping.setdefault(original_id, []).append(lane_id)
+            if road_id and road_id.startswith(":") and lane_id:
+                internal_edge_by_lane[lane_id] = road_id
 
-        edge_type = (edge.get("type") or "").lower()  # Edge type, lower case
-        if (
-            edge.get("function") or ""
-        ).lower() == "internal" or not any(  # Skip junction edges
-            marker in edge_type
-            for marker in ("highway", "driving")  # and non-driving edges
+        # Only driving lanes of ordinary roads get a METS-R index.
+        edge_type = (edge.get("type") or "").lower()
+        if (edge.get("function") or "").lower() == "internal" or not any(
+            marker in edge_type for marker in ("highway", "driving")
         ):
-            continue  # Only driving roads get lane indices
-        driving_lanes = []  # (raw suffix, lane ID) of driving lanes
-        for lane in lanes:  # Each lane of the road
-            lane_type = lane.get("type")  # Its type, if given
-            if (
-                lane_type is not None and lane_type.lower() != "driving"
-            ):  # Shoulders and the like
-                continue  # Are not counted
-            lane_id = lane.get("id")  # Its SUMO ID
-            if not lane_id:  # Without an ID
-                continue  # It cannot be indexed
-            try:  # The suffix after the last "_" is SUMO's lane number
-                suffix = int(lane_id.rsplit("_", 1)[1])  # As an integer
-            except (IndexError, ValueError):  # No usable suffix
-                continue  # Skip the lane
-            driving_lanes.append((suffix, lane_id))  # Keep it for sorting
-        for lane_index, (_, lane_id) in enumerate(sorted(driving_lanes)):  # In SUMO order
-            lane_indices[lane_id] = lane_index  # METS-R's compact index
+            continue
+        driving_lanes = []
+        for lane in lanes:
+            lane_type = lane.get("type")
+            if lane_type is not None and lane_type.lower() != "driving":
+                continue
+            lane_id = lane.get("id")
+            if not lane_id:
+                continue
+            try:
+                suffix = int(lane_id.rsplit("_", 1)[1])
+            except (IndexError, ValueError):
+                continue
+            driving_lanes.append((suffix, lane_id))
+        for lane_index, (_, lane_id) in enumerate(sorted(driving_lanes)):
+            lane_indices[lane_id] = lane_index
 
-        if road_id and not road_id.startswith(":"):  # An ordinary road
-            for lane in lanes:  # Each lane
-                lane_id, raw_index = lane.get("id"), lane.get(
-                    "index"
-                )  # ID and raw SUMO index
-                if (
-                    lane_id in lane_indices and raw_index is not None
-                ):  # A driving lane with an index
-                    lane_by_road_and_index[road_id, raw_index] = (
-                        lane_id  # For connection lookups
-                    )
+        if road_id and not road_id.startswith(":"):
+            for lane in lanes:
+                lane_id, raw_index = lane.get("id"), lane.get("index")
+                if lane_id in lane_indices and raw_index is not None:
+                    lane_by_road_and_index[road_id, raw_index] = lane_id
 
-    for connection in root.iterfind("connection"):  # Every SUMO connection
-        source, target, via = (  # Its incoming road, outgoing road and junction lane
-            connection.get("from"),  # Incoming road
-            connection.get("to"),  # Outgoing road
-            connection.get("via"),  # Junction lane between them
+    for connection in root.iterfind("connection"):
+        source, target, via = (
+            connection.get("from"),
+            connection.get("to"),
+            connection.get("via"),
         )
-        if (  # Keep only connections between two ordinary roads through a junction lane
-            not source  # Missing incoming road
-            or not target  # Missing outgoing road
-            or not via  # No junction lane
-            or source.startswith(":")  # Incoming side is a junction edge
-            or target.startswith(":")  # Outgoing side is a junction edge
+        # Keep only connections between two ordinary roads through a junction lane.
+        if (
+            not source
+            or not target
+            or not via
+            or source.startswith(":")
+            or target.startswith(":")
         ):
-            continue  # Skip it
-        source_lane = lane_by_road_and_index.get(
-            (source, connection.get("fromLane"))
-        )  # Incoming lane
-        target_lane = lane_by_road_and_index.get(
-            (target, connection.get("toLane"))
-        )  # Outgoing lane
-        if source_lane is None or target_lane is None:  # Not both driving lanes
-            continue  # Skip it
-        pair = source_lane, target_lane  # The lane pair this junction lane connects
-        via_pairs = internal_lane_connections.setdefault(
-            via, []
-        )  # Pairs of this junction lane
-        if pair not in via_pairs:  # Not recorded yet
-            via_pairs.append(pair)  # Record it
-        internal_edge = internal_edge_by_lane.get(
-            via
-        )  # Junction edge of this junction lane
-        if internal_edge is not None:  # Known edge
-            edge_pairs = internal_edge_connections.setdefault(
-                internal_edge, []
-            )  # Pairs of the edge
-            if pair not in edge_pairs:  # Not recorded yet
-                edge_pairs.append(pair)  # Record it
+            continue
+        source_lane = lane_by_road_and_index.get((source, connection.get("fromLane")))
+        target_lane = lane_by_road_and_index.get((target, connection.get("toLane")))
+        if source_lane is None or target_lane is None:
+            continue
+        pair = source_lane, target_lane
+        via_pairs = internal_lane_connections.setdefault(via, [])
+        if pair not in via_pairs:
+            via_pairs.append(pair)
+        internal_edge = internal_edge_by_lane.get(via)
+        if internal_edge is not None:
+            edge_pairs = internal_edge_connections.setdefault(internal_edge, [])
+            if pair not in edge_pairs:
+                edge_pairs.append(pair)
 
-    for signal in root.findall(".//tlLogic"):  # Every traffic-light program
-        for param in signal.findall("param"):  # Its parameters
-            key = param.get("key", "")  # Parameter name
-            if key.startswith("linkSignalID:"):  # A signal link
-                signal_key = f"{signal.get('id')}_{key.split(':')[1]}"  # "<light>_<link>"
-                signal_mapping[signal_key] = param.get(
-                    "value", ""
-                ).split()  # Its SUMO lanes
-    return NetworkMetadata(  # Freeze everything into the metadata
-        lane_mapping=lane_mapping,  # Scenic lane key -> SUMO lanes
-        lane_indices=lane_indices,  # SUMO lane -> METS-R lane index
-        internal_lane_connections=internal_lane_connections,  # Junction lane -> lane pairs
-        internal_edge_connections=internal_edge_connections,  # Junction edge -> lane pairs
-        signal_mapping=signal_mapping,  # Signal link -> SUMO lanes
+    for signal in root.findall(".//tlLogic"):
+        for param in signal.findall("param"):
+            key = param.get("key", "")
+            if key.startswith("linkSignalID:"):
+                signal_key = f"{signal.get('id')}_{key.split(':')[1]}"
+                signal_mapping[signal_key] = param.get("value", "").split()
+    return NetworkMetadata(
+        lane_mapping=lane_mapping,
+        lane_indices=lane_indices,
+        internal_lane_connections=internal_lane_connections,
+        internal_edge_connections=internal_edge_connections,
+        signal_mapping=signal_mapping,
     )
 
 
-def build_road_mappings(lane_mapping):
-    """Index road IDs in both directions without interpreting their contents."""
-    roads_by_scenic = {}  # Scenic road -> METS-R roads
-    scenic_roads_by_native = {}  # METS-R road -> Scenic roads
-    for scenic_lane, native_lanes in lane_mapping.items():  # Each Scenic lane key
-        scenic_road = scenic_lane.rsplit("_", 1)[0]  # Its road ("43_-1" -> "43")
-        mapped_roads = roads_by_scenic.setdefault(
-            scenic_road, set()
-        )  # METS-R roads seen so far
-        for native_lane in native_lanes:  # Each SUMO lane it maps to
-            native_road = native_lane.rsplit("_", 1)[0]  # Its road ("-43_0" -> "-43")
-            if native_road not in mapped_roads:  # First link between these two roads
-                mapped_roads.add(native_road)  # Record it forwards
-                scenic_roads_by_native.setdefault(native_road, []).append(
-                    scenic_road
-                )  # And backwards
-    return roads_by_scenic, scenic_roads_by_native  # Both directions
+def build_road_mappings(
+    lane_mapping: Mapping[str, tuple[str, ...]],
+) -> tuple[dict[str, set[str]], dict[str, list[str]]]:
+    """Get the METS-R roads of each Scenic road, and the reverse."""
+    roads_by_scenic = {}
+    scenic_roads_by_native = {}
+    for scenic_lane, native_lanes in lane_mapping.items():
+        # Remove the lane from the ID, for example "43_-1" -> "43".
+        scenic_road = scenic_lane.rsplit("_", 1)[0]
+        mapped_roads = roads_by_scenic.setdefault(scenic_road, set())
+        for native_lane in native_lanes:
+            native_road = native_lane.rsplit("_", 1)[0]
+            if native_road not in mapped_roads:
+                mapped_roads.add(native_road)
+                scenic_roads_by_native.setdefault(native_road, []).append(scenic_road)
+    return roads_by_scenic, scenic_roads_by_native
 
 
-def map_scenic_to_metsr_road(metadata, road):
-    """Return METS-R roads represented by one Scenic road."""
-    road_id = str(road.id)  # Scenic road ID as a string key
-    mapped = metadata.roads_by_scenic.get(road_id)  # Its METS-R roads
-    assert (
-        mapped is not None
-    ), f"Error identifying associated ID for {road_id}"  # Every road maps
-    return mapped  # METS-R road IDs
+def map_scenic_to_metsr_road(metadata: NetworkMetadata, road: Road) -> frozenset[str]:
+    """Get the METS-R roads of a Scenic road."""
+    road_id = str(road.id)
+    mapped = metadata.roads_by_scenic.get(road_id)
+    assert mapped is not None, f"Error identifying associated ID for {road_id}"
+    return mapped
 
 
-def map_scenic_to_metsr_lanes(metadata, lane):
-    """Return native road IDs represented by one Scenic lane section."""
-    lanes = metadata.lane_mapping.get(
-        f"{lane.road.id}_{lane.id}"
-    )  # SUMO lanes of this lane
-    if lanes is None:  # Not mapped
-        return None  # Nothing to return
-    return {lane_id.rsplit("_", 1)[0] for lane_id in lanes}  # Their METS-R roads
+def map_scenic_to_metsr_lanes(metadata: NetworkMetadata, lane: Lane) -> set[str] | None:
+    """Get the METS-R roads of a Scenic lane, if it has any."""
+    lanes = metadata.lane_mapping.get(f"{lane.road.id}_{lane.id}")
+    if lanes is None:
+        return None
+    return {lane_id.rsplit("_", 1)[0] for lane_id in lanes}
 
 
-def generate_metsr_trajectory(metadata, trajectory):
-    """Translate a Scenic lane sequence to the corresponding native road sequence."""
-    roads = []  # METS-R roads, in order
-    for lane in trajectory:  # Each Scenic lane of the trajectory
-        mapped = map_scenic_to_metsr_lanes(metadata, lane)  # Its METS-R roads
-        if mapped:  # Mapped
-            if len(mapped) > 1:  # Ambiguous mapping
-                print(
-                    f"What do you even do in this case: {mapped} "
-                )  # Warn, as METSR2 does
-            roads.append(mapped.pop())  # Use one of them
-        else:  # Not mapped
+def generate_metsr_trajectory(
+    metadata: NetworkMetadata, trajectory: list[Lane]
+) -> list[str]:
+    """Convert a sequence of Scenic lanes to the METS-R roads to follow."""
+    roads = []
+    for lane in trajectory:
+        mapped = map_scenic_to_metsr_lanes(metadata, lane)
+        if mapped:
+            if len(mapped) > 1:
+                print(f"What do you even do in this case: {mapped} ")
+            roads.append(mapped.pop())
+        else:
             print(
-                f"Skipped non existing mapping for laneSection: {lane.road.id}_{lane.id}"  # Warn
+                f"Skipped non existing mapping for laneSection: {lane.road.id}_{lane.id}"
             )
     # METS-R finds the way through intersections, and rejects routes which include them.
-    return [road for road in roads if not road.startswith(":")]  # SUMO's junction IDs
+    # Their IDs start with ":" in SUMO.
+    return [road for road in roads if not road.startswith(":")]
 
 
 def getMetsrRoad(
     lane_map: LaneMap, element: LinearElement | int, role: str
 ) -> str | None:
-    """Get the METS-R road of a car's origin or destination.
+    """Get the METS-R road of a car's origin or destination, or `None` for -1 (any road).
 
-    Args:
-        lane_map: The `LaneMap` of METS-R's map.
-        element: A road or lane of the Scenic network, or -1 for any road.
-        role: "origin" or "destination", for error messages.
-
-    Returns:
-        The ID of the METS-R road, or `None` for -1.
+    The role, "origin" or "destination", is for error messages.
     """
     if isinstance(element, LinearElement):
         road = lane_map.roadOf(element)
-        if road not in lane_map.roads:  # Not in METS-R's map, or a connector
+        if road not in lane_map.roads:
             raise METSRError(f"METS-R's map has no road for {role} {element}")
         return road
     if element == -1:
@@ -340,18 +279,11 @@ def getMetsrRoad(
 
 
 def getRemainingLanes(obj: Object) -> list[Lane]:
-    """Get the lanes of a car's trajectory which it has not passed yet.
-
-    Args:
-        obj: A car which has a trajectory.
-
-    Returns:
-        The lanes from the one the car is on, or all of them if it is on none.
-    """
+    """Get the lanes of a car's trajectory from the one it is on, or all if on none."""
     lanes = obj.trajectory
     start = next(
         (i for i, lane in enumerate(lanes) if lane.containsPoint(obj.position)),
-        0,  # On none of them: keep the whole trajectory
+        0,
     )
     return lanes[start:]
 
@@ -359,18 +291,11 @@ def getRemainingLanes(obj: Object) -> list[Lane]:
 def getCarlaPath(
     client: METSRClient, planner: GlobalRoutePlanner, obj: Object
 ) -> list[carla.Location]:
-    """Get the path CARLA's autopilot follows for a car.
-
-    Queries METS-R for the end of the car's route if the car has no trajectory.
-
-    Args:
-        client: The client of METS-R.
-        planner: Finds routes on CARLA's map.
-        obj: A car which CARLA drives.
+    """Get the path for CARLA's autopilot to follow with a car.
 
     Returns:
-        The end of each lane of the car's trajectory from the one it is on, if it has
-        a trajectory; otherwise points along the route METS-R chose for it.
+        The end of each remaining lane of the car's trajectory if it has one; otherwise
+        the path from `generate_carla_trajectory`.
     """
     if obj.trajectory:
         return [
@@ -382,26 +307,16 @@ def getCarlaPath(
 def generate_carla_trajectory(
     client: METSRClient, planner: GlobalRoutePlanner, route: list[str], obj: Object
 ) -> list[carla.Location]:
-    """
-    Docstring for generate_carla_trajaectory
+    """Plan a path on CARLA's map from a car to the end of its METS-R route.
 
-    Given a sequence of SUMO roads generate a sequence of CARLA waypoints
-    for CARLA autopilot to follow
-
-    :param client: The client of METS-R
-    :type client: METSRClient
-    :param planner: Finds routes on CARLA's map
-    :type planner: GlobalRoutePlanner
-    :param route: List of SUMO road IDs
-    :type route: List[str]
+    Queries METS-R for the position of the end. Only the last road of the route is used.
     """
     end = route[-1]
-    (record,) = client.query_centerline([end], 0)  # Lane 0 of last road
-    target_end = record["centerline"][-1]  # End of that lane
+    (record,) = client.query_centerline([end], 0)
+    target_end = record["centerline"][-1]
 
-    target_start = carla.Location(
-        obj.position.x, -obj.position.y, 0
-    )  # convert METS-R points to CARLA
+    # CARLA's y axis points the opposite way.
+    target_start = carla.Location(obj.position.x, -obj.position.y, 0)
     target_end = carla.Location(target_end[0], -target_end[1], 0)
 
     waypoints = [wp for wp, _ in planner.trace_route(target_start, target_end)]
@@ -419,18 +334,27 @@ def generate_carla_trajectory(
     return [wp.transform.location for wp in ends or waypoints]
 
 
-def repair_mapping(metadata, road_ids, bubble_road_ids, scenic_roads_by_id):
-    """Include Scenic road fragments represented by the same native bubble road."""
-    repaired = []  # Scenic roads to add to the bubble
-    for road_id in bubble_road_ids:  # Each METS-R road in the bubble
-        connected = metadata.scenic_roads_by_native.get(
-            road_id, ()
-        )  # Scenic roads it represents
-        if len(connected) > 1:  # Split across several Scenic roads
-            repaired.extend(  # Add the missing pieces
-                scenic_roads_by_id[scenic_id]  # As Scenic roads
-                for scenic_id in connected  # Of every piece
-                if scenic_id not in road_ids
-                and scenic_id in scenic_roads_by_id  # Not yet included
+def repair_mapping(
+    metadata: NetworkMetadata,
+    road_ids: list[str],
+    bubble_road_ids: tuple[str, ...],
+    scenic_roads_by_id: Mapping[str, Road],
+) -> list[Road]:
+    """Get the Scenic roads missing from a bubble which are part of its METS-R roads.
+
+    Args:
+        metadata: The metadata of METS-R's map.
+        road_ids: Scenic roads in the bubble.
+        bubble_road_ids: METS-R roads in the bubble.
+        scenic_roads_by_id: Every road of the Scenic network.
+    """
+    repaired = []
+    for road_id in bubble_road_ids:
+        connected = metadata.scenic_roads_by_native.get(road_id, ())
+        if len(connected) > 1:
+            repaired.extend(
+                scenic_roads_by_id[scenic_id]
+                for scenic_id in connected
+                if scenic_id not in road_ids and scenic_id in scenic_roads_by_id
             )
-    return repaired  # Scenic roads to add
+    return repaired

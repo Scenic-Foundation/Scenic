@@ -43,8 +43,8 @@ class VehicleState:
     def stranded(self) -> bool:
         """Whether the vehicle has a trip but will never move.
 
-        METS-R can pick an origin road which vehicles cannot depart from, without reporting
-        an error.
+        METS-R can pick an origin road which vehicles cannot depart from, without
+        reporting an error.
         """
         return self.has_trip and not self.on_road and self.queued_road is None
 
@@ -146,8 +146,8 @@ class METSRClient:
     def query_centerline(self, id: list[str], lane_index: int) -> list[dict]:
         """Query the centerlines of the given roads and connectors, in order.
 
-        Records of roads have the ``centerline`` of the given lane, empty if there is no such
-        lane. Those of connectors have the ``centerlines`` of all their paths.
+        Records of roads have the ``centerline`` of the given lane, empty if there is no
+        such lane. Those of connectors have the ``centerlines`` of all their paths.
         """
         query = [
             dict(segmentId=segment, laneIndex=lane_index, transformCoordinates=True)
@@ -158,7 +158,7 @@ class METSRClient:
     def query_route_between_roads(
         self, orig_road: str, dest_road: str
     ) -> list[str] | None:
-        """Query the roads and connectors on the shortest route between two roads, if any."""
+        """Query the segments on the shortest route between two roads, if there is one."""
         query = dict(
             originRoadId=orig_road,
             destinationRoadId=dest_road,
@@ -252,10 +252,10 @@ class METSRClient:
         return [states[vehicle] for vehicle in id]
 
     def query_boundary_vehicle(self, boundary_dist: float) -> list[int]:
-        """Query the IDs of private vehicles METS-R drives just past the co-simulated region.
+        """Query the IDs of private vehicles METS-R drives just past co-simulated roads.
 
-        Their fronts are less than ``boundary_dist`` meters along a road which starts at the end
-        of a co-simulated connector.
+        Their fronts are less than ``boundary_dist`` meters along a road which starts at
+        the end of a co-simulated connector.
         """
         reply = self._request("boundaryVehicle", boundaryDist=boundary_dist)
         records = reply["data"]
@@ -272,7 +272,7 @@ class METSRClient:
         return [vehicle for r in records for vehicle in r["privateVehicleIds"]]
 
     def query_cosim_vehicle(self) -> list[int]:
-        """Query the IDs of private vehicles on the roads and connectors of the co-simulator."""
+        """Query the IDs of private vehicles on co-simulated roads and connectors."""
         reply = self._request("coSimVehicle")
         records = reply["data"]
         return [r["vehicleId"] for r in records if r["isPrivate"]]
@@ -281,8 +281,8 @@ class METSRClient:
         """Hand roads over to the co-simulator, along with the connectors touching them.
 
         Returns:
-            The roads METS-R cannot hand over yet, for example because a vehicle is entering
-            one. They can be requested again on a later tick.
+            The roads METS-R cannot hand over yet, for example because a vehicle is
+            entering one. They can be requested again on a later tick.
         """
         return self._control_roads("setCoSimRoad", "hand over", id)
 
@@ -290,7 +290,8 @@ class METSRClient:
         """Give roads back to METS-R from the co-simulator.
 
         Returns:
-            The roads METS-R cannot take back yet. They can be released again on a later tick.
+            The roads METS-R cannot take back yet. They can be released again on a later
+            tick.
         """
         return self._control_roads("releaseCoSimRoad", "take back", id)
 
@@ -305,9 +306,9 @@ class METSRClient:
     ) -> None:
         """Create a private vehicle on a road or connector given to the co-simulator.
 
-        METS-R picks the lane from the position and bearing, which are as in `VehicleState`. It
-        rejects a position where the vehicle overlaps another, and a destination road without a
-        zone. It uses its default length if it is `None`.
+        METS-R picks the lane from the position and bearing, which are as in
+        `VehicleState`. It rejects a position where the vehicle overlaps another, and a
+        destination road without a zone. It uses its default length if it is `None`.
         """
         x, y, z = position
         self._control(
@@ -379,7 +380,7 @@ class METSRClient:
 
     @staticmethod
     def _parse_vehicle(record: dict) -> VehicleState:
-        # METS-R leaves out the fields read with `get` when they don't apply to the vehicle.
+        # METS-R leaves out the fields read with `get` when they don't apply.
         return VehicleState(
             id=record["vehicleId"],
             position=(record["x"], record["y"], record["z"]),
