@@ -1964,6 +1964,24 @@ class TestOperator:
             parse_string_helper("require x implies y implies z")
         assert "must take exactly two operands" in e.value.msg
 
+    def test_implies_group_left(self):
+        mod = parse_string_helper("require (x implies y) implies z")
+        stmt = mod.body[0]
+        match stmt:
+            case Require(ImpliesOp(ImpliesOp(Name("x"), Name("y")), Name("z"))):
+                assert True
+            case _:
+                assert False
+
+    def test_implies_temporal_group_left(self):
+        mod = parse_string_helper("require (always x) implies y")
+        stmt = mod.body[0]
+        match stmt:
+            case Require(ImpliesOp(Always(Name("x")), Name("y"))):
+                assert True
+            case _:
+                assert False
+
     def test_next_implies(self):
         mod = parse_string_helper("require next x implies y")
         stmt = mod.body[0]

@@ -1712,7 +1712,7 @@ scenic_temporal_inversion (memo):
 # matching expressions like "(X) > 5", which should be parsed by `comparison`
 # instead. Invalid code like "(always(X)) > 5" is parsed as an ordinary
 # expression (with a call to the "always" function) and caught in the compiler.
-scenic_temporal_group: '(' a=scenic_temporal_expression ')' &('until' | 'or' | 'and' | ')' | ';' | NEWLINE) { a }
+scenic_temporal_group: '(' a=scenic_temporal_expression ')' &('until' | "implies" | 'or' | 'and' | ')' | ';' | NEWLINE) { a }
 
 # Scenic instance creation
 # ------------------------

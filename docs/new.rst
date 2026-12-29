@@ -34,6 +34,8 @@ Notable bug fixes:
 
 	* Fixed :ref:`soft requirements <soft-requirements>` being treated as hard requirements during dynamic simulations.
 
+	* Fixed a syntax error when a parenthesized ``implies`` or temporal expression is used on the left of ``implies``.
+
 
 Scenic 3.1.1
 ------------
