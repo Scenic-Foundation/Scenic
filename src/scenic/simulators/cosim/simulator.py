@@ -1,12 +1,17 @@
+from collections.abc import Collection
 import enum
 import math
 import os
+from os import PathLike
 import random
+from typing import Any
 
 import pygame
 
+from scenic.core.dynamics.actions import Action
 from scenic.core.object_types import Object
 from scenic.core.regions import PolygonalRegion
+from scenic.core.scenarios import Scene
 from scenic.core.simulators import (
     ObjectMissingInSimulation,
     Simulation,
@@ -19,16 +24,17 @@ from scenic.domains.driving.simulators import DrivingSimulation, DrivingSimulato
 import scenic.simulators.carla.actions as carla_actions
 import scenic.simulators.carla.utils.utils as utils
 import scenic.simulators.carla.utils.visuals as visuals
-from scenic.simulators.cosim.utils import (  # Map data, bubbles, handoffs
-    bubble_utils,
-    handoff_utils,
-    network_utils,
-)
+from scenic.simulators.cosim.utils import bubble_utils, handoff_utils, network_utils
 import scenic.simulators.cosim.utils.utils as _utils
 from scenic.simulators.cosim.utils.utils import *
-from scenic.simulators.metsr.client import CoSimPose, METSRClient, METSRError
+from scenic.simulators.metsr.client import (
+    CoSimPose,
+    METSRClient,
+    METSRError,
+    VehicleState,
+)
 from scenic.simulators.metsr.simulator import findRoute, locateFront, startTrip
-from scenic.simulators.metsr.utils import (  # metsrBearing added
+from scenic.simulators.metsr.utils import (
     LaneMap,
     frontOffset,
     getMetsrCenter,
@@ -46,44 +52,71 @@ except ImportError as e:
     raise ModuleNotFoundError('CARLA scenarios require the "carla" Python package') from e
 
 
-# Frequency which METSR Vehicles states are updated at
+# Steps between updates in Scenic of the METS-R cars away from the bubble.
 UPDATE_FREQUENCY = 5
 
 
 class DrivenBy(enum.Enum):
     """The simulator driving a car in a co-simulation."""
 
-    CARLA = enum.auto()  # Inside the bubble
-    METSR = enum.auto()  # Outside the bubble
+    CARLA = enum.auto()
+    METSR = enum.auto()
 
 
 class CosimSimulator(DrivingSimulator):
+    """Connection to METS-R and CARLA servers, which must already be running.
+
+    Args:
+        carla_map: Name of the CARLA map to load, or `None` to load `map_path` instead.
+        map_path: Path to the OpenDRIVE map.
+        xml_map: Path to the SUMO network of the same map.
+        bubble_size: Size of the bubble around the ego, in meters.
+        address: Host CARLA is running on.
+        carla_port: Port CARLA is listening on.
+        metsr_host: Host METS-R is running on.
+        metsr_port: Port METS-R is listening on.
+        timestep: Seconds per Scenic step. ``sim_timestep`` must be a multiple of it.
+        sim_timestep: Seconds per tick of METS-R, as set when starting it, and of CARLA.
+            At most 0.1.
+        traffic_manager_port: Port of CARLA's traffic manager; by default, 6000 above
+            ``carla_port``.
+        metsr_sim_dir: Not used.
+        timeout: Seconds to wait for CARLA to reply.
+        verbose: Whether to print every message sent to and received from METS-R.
+        render: Whether to show the camera view of the ego.
+        record: Folder to save CARLA recordings in, or an empty string not to record.
+        metsr_viz_port: Port of the METS-R map view, which is disabled for now.
+        metsr_render_freq: Steps between updates of the METS-R map view.
+        boundary_dist: Distance past the bubble's exits, in meters, within which the cars
+            METS-R drives are shown in CARLA.
+    """
+
     def __init__(
         self,
-        carla_map,
-        map_path,
-        xml_map,
-        bubble_size=50,  # Might be good to add some logic for what a minimal bubble size is so users cannot make it too small
-        address="127.0.0.1",
-        carla_port=2000,
-        metsr_host="localhost",  # Not sure what this actually means here
-        metsr_port=4000,
-        timestep=0.1,  # Not entirely sure what the distinction between timestep and sim_timestep is in metsr
-        sim_timestep=0.1,
-        traffic_manager_port=None,
-        metsr_sim_dir=None,
-        timeout=20,
-        verbose=False,
-        render=True,
-        record="",
-        metsr_viz_port=8765,
-        metsr_render_freq=10,
-        boundary_dist=6,  # Meters, from the start of a road leaving the bubble
-    ):
+        carla_map: str | None,
+        map_path: str | PathLike,
+        xml_map: str | PathLike,
+        bubble_size: float = 50,
+        address: str = "127.0.0.1",
+        carla_port: int = 2000,
+        metsr_host: str = "localhost",
+        metsr_port: int = 4000,
+        timestep: float = 0.1,
+        sim_timestep: float = 0.1,
+        traffic_manager_port: int | None = None,
+        metsr_sim_dir: str | PathLike | None = None,
+        timeout: float = 20,
+        verbose: bool = False,
+        render: bool = True,
+        record: str = "",
+        metsr_viz_port: int = 8765,
+        metsr_render_freq: int = 10,
+        boundary_dist: float = 6,
+    ) -> None:
         super().__init__()
-        # TODO rename these this is terrible
+        # TODO: rename these
         self.timestep = timestep
-        self.sim_timestep = sim_timestep  # This should represent the timestep recorded in the METSR config
+        self.sim_timestep = sim_timestep
 
         if self.timestep < self.sim_timestep:
             if self.sim_timestep % self.timestep == 0:
@@ -103,25 +136,18 @@ class CosimSimulator(DrivingSimulator):
         self.map_path = map_path
 
         self.bubble_size = bubble_size
-        self.boundary_dist = boundary_dist  # Given to every simulation
-        self.network_metadata = network_utils.load_network_metadata(
-            xml_map
-        )  # METS-R map data, once
-        self.bubble_store = bubble_utils.BubbleStore(
-            map_path, xml_map, bubble_size
-        )  # Stored bubbles
+        self.boundary_dist = boundary_dist
+        self.network_metadata = network_utils.load_network_metadata(xml_map)
+        self.bubble_store = bubble_utils.BubbleStore(map_path, xml_map, bubble_size)
         self.render = render
         self.record = record
         self.metsr_sim_dir = metsr_sim_dir
         self.metsr_render_freq = metsr_render_freq
 
-        # Setting up the Carla Simulator
         verbosePrint(f"Connection to CARLA on port {carla_port}")
         self.carla_client = carla.Client(address, carla_port)
         self.carla_client.set_timeout(timeout)
-        """
-        Need to figure out how to handle the map paths for this
-        """
+        # TODO: decide how to handle the map paths
         if carla_map is not None:
             try:
                 print(f"Loading carla world: {carla_map}")
@@ -130,7 +156,6 @@ class CosimSimulator(DrivingSimulator):
                 raise RuntimeError(f"CARLA could not load world '{carla_map}'") from e
         else:
             print(f"Loading carla Map: {map_path}")
-            # TODO figure out how to properly do the map handling here
             if str(map_path).endswith(".xodr"):
                 with open(map_path) as odr_file:
                     self.world = self.carla_client.generate_opendrive_world(
@@ -158,9 +183,8 @@ class CosimSimulator(DrivingSimulator):
         verbosePrint("Carla was initialized correctly proceeding to Metsr")
         self.metsr_viz_port = metsr_viz_port
 
-        # Setting up Metsr simulator
         self.metsr_client = METSRClient(host=metsr_host, port=metsr_port, verbose=verbose)
-        self.lane_map = LaneMap(self.metsr_client, xml_map)  # To place cars on its lanes
+        self.lane_map = LaneMap(self.metsr_client, xml_map)
 
         # TODO: restore the METS-R map view
         # if self.render:
@@ -170,7 +194,10 @@ class CosimSimulator(DrivingSimulator):
 
         verbosePrint("Clients have successfully been initialized")
 
-    def createSimulation(self, scene, *, timestep, **kwargs):  # TODO: fix timestep
+    # TODO: fix timestep
+    def createSimulation(
+        self, scene: Scene, *, timestep: float | None, **kwargs: Any
+    ) -> "CosimSimulation":
         if timestep is not None and timestep != self.timestep:
             raise RuntimeError(
                 "cannot customize timestep for individual CARLA simulations; "
@@ -186,18 +213,18 @@ class CosimSimulator(DrivingSimulator):
             sim_ticks_per_metsr=self.sim_ticks_per_metsr,
             tm=self.tm,
             bubble_size=self.bubble_size,
-            boundary_dist=self.boundary_dist,  # Same distance for every simulation
+            boundary_dist=self.boundary_dist,
             render=self.render,
             record=self.record,
-            network_metadata=self.network_metadata,  # METS-R map data, shared by simulations
-            bubble_store=self.bubble_store,  # Bubbles, loaded once and shared
+            network_metadata=self.network_metadata,
+            bubble_store=self.bubble_store,
             metsr_viz_port=self.metsr_viz_port,
             metsr_render_freq=self.metsr_render_freq,
             **kwargs,
         )
 
-    def destroy(self):
-        self.bubble_store.remove()  # Delete the stored bubbles once the simulator is done
+    def destroy(self) -> None:
+        self.bubble_store.remove()
         # self.metsr_client.stop_viz()  # TODO: restore the METS-R map view
         self.metsr_client.close()
         super().destroy()
@@ -209,38 +236,49 @@ class CosimSimulator(DrivingSimulator):
 
 
 class CosimSimulation(DrivingSimulation):
+    """A co-simulation, in which CARLA drives the cars in the bubble and METS-R the rest.
+
+    Every object has a vehicle in METS-R; those in the bubble also have a CARLA actor.
+    See `CosimSimulator` for the parameters not listed here.
+
+    Args:
+        lane_map: The `LaneMap` of METS-R's map.
+        sim_ticks_per_carla: CARLA ticks per step.
+        sim_ticks_per_metsr: METS-R ticks per step.
+        tm: CARLA's traffic manager.
+        network_metadata: The `NetworkMetadata` of METS-R's map.
+        bubble_store: The simulator's `BubbleStore`.
+    """
+
     providesOrientation = True
 
     def __init__(
         self,
-        scene,
-        carla_client,
-        metsr_client,
-        lane_map,  # The `LaneMap` of METS-R's map
-        timestep,
-        sim_ticks_per_carla,
-        sim_ticks_per_metsr,
-        tm,
-        render,
-        record,
-        network_metadata,  # `NetworkMetadata` of METS-R's map
-        bubble_store,  # The simulator's `BubbleStore`
-        metsr_render_freq=10,
-        bubble_size=100,
-        metsr_viz_port=8080,
-        boundary_dist=6,  # Meters, as in CosimSimulator
-        **kwargs,
-    ):
-
-        # Carla and metrs simulators
+        scene: Scene,
+        carla_client: carla.Client,
+        metsr_client: METSRClient,
+        lane_map: LaneMap,
+        timestep: float,
+        sim_ticks_per_carla: int,
+        sim_ticks_per_metsr: int,
+        tm: carla.TrafficManager,
+        render: bool,
+        record: str,
+        network_metadata: network_utils.NetworkMetadata,
+        bubble_store: bubble_utils.BubbleStore,
+        metsr_render_freq: int = 10,
+        bubble_size: float = 100,
+        metsr_viz_port: int = 8080,
+        boundary_dist: float = 6,
+        **kwargs: Any,
+    ) -> None:
         self.carla_client = carla_client
         self.metsr_client = metsr_client
-        self.lane_map = lane_map  # Where METS-R's lanes are, to create cars on them
-        self.timestep = timestep  # Timestep for each step
+        self.lane_map = lane_map
+        self.timestep = timestep
         self.sim_ticks_per_carla = sim_ticks_per_carla
         self.sim_ticks_per_metsr = sim_ticks_per_metsr
-        # Initializing CARLA params
-        self.tm = tm  # Carla Traffic manager
+        self.tm = tm
         self.carla_world = self.carla_client.get_world()
         self.map = self.carla_world.get_map()
         self.blueprintLib = self.carla_world.get_blueprint_library()
@@ -249,11 +287,10 @@ class CosimSimulation(DrivingSimulation):
         self.record = record
         self.cameraManager = None
 
-        # Initializing METSR params
         self.next_pv_id = 0
-        self.pv_id_map = {}
-        self.network_metadata = network_metadata  # Scenic <-> METS-R mappings
-        self.bubble_store = bubble_store  # Precomputed bubbles of every road
+        self.pv_id_map = {}  # METS-R ID of each object
+        self.network_metadata = network_metadata
+        self.bubble_store = bubble_store
         self._client_calls = []
         self.count = 0
         self.metsr_viz_port = metsr_viz_port
@@ -261,47 +298,33 @@ class CosimSimulation(DrivingSimulation):
         self.stream_url = f"ws://127.0.0.1:{self.metsr_viz_port}"
         self.metsr_lane_cache = {}
 
-        # CoSim related params
         self.bubble_size = bubble_size
-        self.boundary_dist = boundary_dist  # Sent to METS-R with every query
+        self.boundary_dist = boundary_dist
         self.workspace = scene.workspace
-        self.carla_control_roads = {}
+        self.carla_control_roads = {}  # METS-R roads which are co-simulated
         self.bubble_spawn_queue = set({})
         self.frozen_scenic_roads = []
-        self.metsr_actors = (
-            set()
-        )  # Objects with a METSR vehicle (every object, including the ego)
-        self.carla_actors = set()  # Objects with a CARLA actor
+        self.metsr_actors = set()  # Objects METS-R drives, and the ego
+        self.carla_actors = set()  # Objects CARLA drives
         self.boundary_actors = {}  # CARLA obstacle of each METS-R car near an exit
         self.boundary_ids = []  # METS-R IDs of those cars, since METS-R last ticked
         self.metsr_road_lines = []
         self.spawn_points = self.carla_world.get_map().get_spawn_points()
-        self.completed_route = {}
-        self.new_objects = set()
+        self.completed_route = {}  # Cars which finished their route
+        self.new_objects = set()  # Objects created since updateObjects last ran
         self.grp = None
         self.update_frequency = UPDATE_FREQUENCY
 
         super().__init__(scene, timestep=timestep, **kwargs)
 
     def setup(self) -> None:
-        """
-        Docstring for setup
-
-        Setup the simulation instance
-        """
-        # Updated version takes no arguements
         self.metsr_client.reset()
-        # Start the visualization once
         verbosePrint(f"Initializing METS-R visualization server")
 
-        self.valid_metsr_roads = self.lane_map.roads  # IDs of METS-R's roads
-        self.metsr_connectors = handoff_utils.connector_roads(
-            self.lane_map
-        )  # Ends of its connectors
+        self.valid_metsr_roads = self.lane_map.roads
+        self.metsr_connectors = handoff_utils.connector_roads(self.lane_map)
 
-        self.bubble_store.load(
-            self.workspace.network, self.network_metadata
-        )  # Read or compute once
+        self.bubble_store.load(self.workspace.network, self.network_metadata)
 
         self.grp = GlobalRoutePlanner(self.map, sampling_resolution=2.0)
 
@@ -312,8 +335,6 @@ class CosimSimulation(DrivingSimulation):
             elif isinstance(weather, dict):
                 self.carla_world.set_weather(carla.WeatherParameters(**weather))
 
-        # Setup HUD
-        # self.render=False
         if self.render:
             self.displayDim = (1280, 720)
             self.displayClock = pygame.time.Clock()
@@ -335,14 +356,12 @@ class CosimSimulation(DrivingSimulation):
             name = os.path.abspath(name)
             self.carla_client.start_recorder(name)
 
-        # Create objects.
         super().setup()
         # METS-R cars already near an exit; nothing has queried the cars' states yet.
         self.boundary_ids = self.metsr_client.query_boundary_vehicle(self.boundary_dist)
         self.updateBoundaryVehicles(self._collect_metsr_vehicle_data())
 
-        # TODO create a dict mapping for maps and IDS
-        # Build METSR Visualization url
+        # TODO: map each map to its ID in the METS-R map view
         self.map_id = 12
 
         world_map_name = self.map.name
@@ -375,7 +394,6 @@ class CosimSimulation(DrivingSimulation):
                 )
         self.carla_world.tick()
 
-        # Set up camera manager and collision sensor for ego
         if self.render:
             camIndex = 0
             camPosIndex = 0
@@ -387,7 +405,8 @@ class CosimSimulation(DrivingSimulation):
             self.cameraManager.set_sensor(camIndex)
             self.cameraManager.set_transform(self.camTransform)
 
-        self.carla_world.tick()  ## allowing manualgearshift to take effect
+        # Lets the change of manual_gear_shift take effect.
+        self.carla_world.tick()
 
         for obj in self.scene.objects:
             if obj.carla_actor_flag:
@@ -398,52 +417,43 @@ class CosimSimulation(DrivingSimulation):
                     )
 
     def createObjectInMetsr(self, obj: Object) -> None:
-        """Create a car in METS-R, controlled by whichever simulator controls its lane.
+        """Create a car in METS-R, driven by whichever simulator controls its lane.
 
         METS-R treats a lane as co-simulated if its road, or a road at either end of its
-        intersection, has been given to the co-simulator. Cars there are created under
-        co-simulation; cars elsewhere are created for METS-R to drive.
+        intersection, has been given to the co-simulator.
         """
-        offset = frontOffset(obj)  # From the center of the car to the point METS-R uses
-        vehicle_id = self.getMetsrPrivateVehId(obj)  # The car's METS-R ID
-        try:  # Any refusal from METS-R means the car cannot be created
-            # The heading of the car's lane, and where its front is.
+        offset = frontOffset(obj)
+        vehicle_id = self.getMetsrPrivateVehId(obj)
+        try:
             heading, front, locations = locateFront(self.lane_map, obj, offset)
             lane, remaining, route = findRoute(
                 self.metsr_client, self.lane_map, locations, obj.destination
-            )  # The lane its front is on, and the roads to follow from there
-            ends = {lane.source_road, lane.target_road}  # Roads deciding who controls it
-            if ends & self.carla_control_roads.keys():  # Co-simulated, so CARLA drives it
+            )
+            ends = {lane.source_road, lane.target_road}
+            # No length is given: METS-R's default leaves room between CARLA's cars.
+            if ends & self.carla_control_roads.keys():
                 self.metsr_client.initialize_cosim_vehicle(
-                    vehicle_id,  # The car's METS-R ID
-                    tuple(front),  # Position of the front, as METS-R expects
-                    metsrBearing(heading),  # Bearing, in degrees clockwise from North
-                    obj.speed,  # Initial speed
-                    route[-1],  # Destination road
-                    None,  # No length: METS-R's default, which leaves room between CARLA's cars
-                )
-            else:  # METS-R drives it
-                startTrip(
-                    self.metsr_client,
                     vehicle_id,
-                    lane,
-                    remaining,
-                    route,
-                    None,  # As above
+                    tuple(front),
+                    metsrBearing(heading),
+                    obj.speed,
+                    route[-1],
+                    None,
                 )
-        except METSRError as e:  # Scenic's error for objects it could not create
+            else:
+                startTrip(self.metsr_client, vehicle_id, lane, remaining, route, None)
+        except METSRError as e:
             raise SimulationCreationError(f"could not create {obj}: {e}") from e
-        obj.route = route  # Roads to follow, for CARLA's autopilot
+        obj.route = route
 
     def createBackgroundCarInMetsr(self, obj: Object) -> None:
         """Create a car for METS-R to place at the start of a road outside the bubble.
 
-        METS-R puts the car on its origin road, or queues it there until there is room,
-        then drives it to its destination along a route of its own. A random origin is
-        one of the roads not co-simulated now.
+        METS-R queues the car there until there is room, then drives it along a route of
+        its own. A random origin is one of the roads not co-simulated now.
         """
-        vehicle_id = self.getMetsrPrivateVehId(obj)  # The car's METS-R ID
-        try:  # Any refusal from METS-R means the car cannot be created
+        vehicle_id = self.getMetsrPrivateVehId(obj)
+        try:
             destination = network_utils.getMetsrRoad(
                 self.lane_map, obj.destination, "destination"
             )
@@ -478,25 +488,27 @@ class CosimSimulation(DrivingSimulation):
             self.metsr_client.generate_trip_between_roads(
                 vehicle_id, origin, route[-1], None
             )
-        except METSRError as e:  # Scenic's error for objects it could not create
+        except METSRError as e:
             raise SimulationCreationError(f"could not create {obj}: {e}") from e
-        obj.route = [route[-1]]  # CARLA's path to it is planned in the bubble
+        # CARLA's path to it is planned once the car is in the bubble.
+        obj.route = [route[-1]]
 
-    def createObjectInCarla(self, obj: Object, update_velocity: bool = False) -> None:
-        """
-        Docstring for createObjectInCarla
+    def createObjectInCarla(self, obj: Object, update_velocity: bool = False) -> bool:
+        """Create an object in CARLA where Scenic has it.
 
-        :param obj: Cosimulation car object
-        :type obj: Scenic Object
+        Args:
+            obj: The object.
+            update_velocity: Whether to also give it its velocity in Scenic.
+
+        Returns:
+            Whether CARLA could spawn it. If not, it is added to `bubble_spawn_queue`.
         """
-        blueprint = utils.getBlueprint(self.blueprintLib, obj)  # Its model and color
+        blueprint = utils.getBlueprint(self.blueprintLib, obj)
         if obj.rolename is not None:
             blueprint.set_attribute("role_name", obj.rolename)
 
-        # set walker as not invincible
         if blueprint.has_attribute("is_invincible"):
             blueprint.set_attribute("is_invincible", "False")
-        # Set up transform
         loc = utils.scenicToCarlaLocation(
             obj.position,
             world=self.carla_world,
@@ -516,7 +528,7 @@ class CosimSimulation(DrivingSimulation):
         carlaActor.set_simulate_physics(obj.physics)
 
         if isinstance(carlaActor, carla.Vehicle):
-            # TODO should get dimensions at compile time, not simulation time
+            # TODO: get dimensions at compile time, not simulation time
             extent = carlaActor.bounding_box.extent
             ex, ey, ez = extent.x, extent.y, extent.z
             # Ensure each extent is positive to work around CARLA issue #5841
@@ -527,7 +539,6 @@ class CosimSimulation(DrivingSimulation):
 
         elif isinstance(carlaActor, carla.Walker):
             carlaActor.apply_control(carla.WalkerControl())
-            # spawn walker controller
             controller_bp = self.blueprintLib.find("controller.ai.walker")
             controller = self.carla_world.try_spawn_actor(
                 controller_bp, carla.Transform(), carlaActor
@@ -548,13 +559,9 @@ class CosimSimulation(DrivingSimulation):
         return True
 
     def createObjectInSimulator(self, obj: Object) -> None:
-        """
-        Docstring for createObjectInSimulator
+        """Create an object in METS-R and, if it is the ego, in CARLA.
 
-        Spawn the object in the appropriate simulator
-            (i) Ego is spawned in both simulators
-            (ii)Ticks metsr to allow the vehicle to enter the road if the simulation has not started
-
+        Other objects enter CARLA in `update_bubble_objects`, once they are in the bubble.
         """
         assert obj.origin, "All objects must have an origin"
         assert obj.destination, "All objects must have an destination"
@@ -562,62 +569,39 @@ class CosimSimulation(DrivingSimulation):
         assert hasattr(
             obj, "carla_actor_flag"
         ), "All objects must have attribute: carla_actor_flag"
-        if obj == self.objects[0]:  # Special handling for ego
+        if obj == self.objects[0]:
             self.ego = obj
             self.spawn_ego(obj)
-            self.carla_actors.add(obj)  # CARLA drives the ego from the start
+            self.carla_actors.add(obj)
         else:
             if obj.placedByMetsr:
                 self.createBackgroundCarInMetsr(obj)
             else:
                 self.createObjectInMetsr(obj)
             if self.count == 0:
-                self.metsr_client.tick()  # allow obj to enter road if possible
+                self.metsr_client.tick()
             obj.carla_actor_flag = False
             obj.spawn_guard = 0
-        self.metsr_actors.add(obj)  # Every object has a METSR vehicle
-        obj.active_autopilot = False  # Whether CARLA's autopilot drives it now
+        self.metsr_actors.add(obj)
+        obj.active_autopilot = False
         self.new_objects.add(obj)
 
     def spawn_ego(self, obj: Object) -> None:
-        """
-        docstring for spawn_ego
-
-        :param ego: Simulation ego object
-        :type ego: EgoCar
-
-        Special handling for spawning the Ego vehicle
-            (1) Collect exact spawn location to define bubbble region
-            (2) Freeze CoSimulated regions inside METSR
-            (3) Create ego in METSR at its spawn location, under co-simulation
-            (4) Spawn ego inside CARLA
-        """
-        _, selection = self._refresh_bubble(
-            obj
-        )  # Stored bubble of the ego's starting road
-        self.freeze_roads(selection.entering)  # Freeze lanes according to Ego Spawn
+        """Create the ego in both simulators, after taking over its bubble's roads."""
+        _, selection = self._refresh_bubble(obj)
+        self.freeze_roads(selection.entering)
         self.metsr_client.tick()
 
-        self.createObjectInMetsr(obj)  # Set the METSR vehicle origin to match ego spawn
-        self.metsr_client.tick()  # Allow the vehicle to spawn
+        self.createObjectInMetsr(obj)
+        self.metsr_client.tick()
 
-        spawn_success = self.createObjectInCarla(
-            obj
-        )  # spawn ego in updated location and update orientation
+        spawn_success = self.createObjectInCarla(obj)
         assert spawn_success, f"Invalid spawn selection point at : {obj.position}"
 
     def getCarlaProperties(
-        self, obj: Object, properties: dict
-    ) -> dict[str, float | Vector | int]:
-        """
-        Docstring for getCarlaProperties
-
-        :param obj: Cosimulation car object
-        :type obj: Scenic Object
-
-        return objects properties from the Carla simulator
-        """
-        # Extract Carla properties
+        self, obj: Object, properties: Collection[str]
+    ) -> dict[str, Any]:
+        """Get an object's dynamic properties from its CARLA actor."""
         carlaActor = obj.carlaActor
         currTransform = carlaActor.get_transform()
         currLoc = currTransform.location
@@ -625,7 +609,6 @@ class CosimSimulation(DrivingSimulation):
         currVel = carlaActor.get_velocity()
         currAngVel = carlaActor.get_angular_velocity()
 
-        # Prepare Scenic object properties
         position = utils.carlaToScenicPosition(currLoc)
         velocity = utils.carlaToScenicPosition(currVel)
         speed = math.hypot(*velocity)
@@ -646,19 +629,12 @@ class CosimSimulation(DrivingSimulation):
         return values
 
     def getMetsrProperties(
-        self, obj: object, properties: dict
-    ) -> dict[str, float | Vector | int]:
-        """
-        Docstring for getMetsrProperties
-
-        :param obj: Cosimulation car object
-        :type obj: Scenic Object
-
-        return objects properties from the METSR simulator
-        """
-        state = self.obj_data_cache[obj]  # METS-R's `VehicleState` of the car
-        speed = state.speed  # Meters per second
-        position, bearing = getMetsrCenter(state, obj)  # Shared with the obstacles
+        self, obj: Object, properties: Collection[str]
+    ) -> dict[str, Any]:
+        """Get an object's dynamic properties from `obj_data_cache`."""
+        state = self.obj_data_cache[obj]
+        speed = state.speed
+        position, bearing = getMetsrCenter(state, obj)
         orientation = Orientation._fromHeading(bearing)
         velocity = Vector(0, speed, 0).rotatedBy(bearing)
         angularSpeed = 0
@@ -675,16 +651,12 @@ class CosimSimulation(DrivingSimulation):
         )
         return values
 
-    def getProperties(
-        self, obj: Object, properties: dict
-    ) -> dict[str, float | Vector | int]:
-        """
-        Docstring for getProperties
+    def getProperties(self, obj: Object, properties: set[str]) -> dict[str, Any] | None:
+        """Get an object's dynamic properties from the simulator driving it.
 
-        :param obj: Cosimulation car object
-        :type obj: Scenic Object
-
-        return objects properties for any CoSim object
+        Returns:
+            The properties, or `None` to keep the current ones if METS-R drives the object
+            and its state was not queried at this step.
         """
         assert hasattr(
             obj, "carla_actor_flag"
@@ -696,50 +668,33 @@ class CosimSimulation(DrivingSimulation):
             if obj in self.obj_data_cache:
                 properties = self.getMetsrProperties(obj, properties)
             else:
-                properties = None  # Pass updates on METSR controlled vehicles some steps
+                properties = None
         return properties
 
     def getDrivingSimulator(self, obj: Object) -> DrivenBy:
-        """Get the simulator driving a car at this step.
-
-        Args:
-            obj: A car of this simulation.
-
-        Returns:
-            `DrivenBy.CARLA` if CARLA drives the car, otherwise `DrivenBy.METSR`.
-        """
-        car = obj._dynamicProxy  # The same for a car and for Scenic's stand-in for it
+        """Get the simulator driving a car at this step."""
+        # The proxy is the same for a car and for Scenic's stand-in for it.
+        car = obj._dynamicProxy
         if any(car is actor._dynamicProxy for actor in self.carla_actors):
             return DrivenBy.CARLA
         return DrivenBy.METSR
 
-    def actionsAreCompatible(self, agent: Object, actions: tuple) -> bool:
+    def actionsAreCompatible(self, agent: Object, actions: tuple[Action, ...]) -> bool:
         """Check whether an agent can take the given actions at this step.
 
-        Each action must accept the agent, as in Scenic, and the car must accept the
-        actions: outside the bubble, only co-simulation actions (see `Car.canTakeActions`).
-
-        Args:
-            agent: The agent which wants to take the actions.
-            actions: The actions it wants to take.
-
-        Returns:
-            Whether it can take them. If not, Scenic raises an `InvalidScenarioError`.
+        Outside the bubble, cars accept only co-simulation actions: see
+        `Car.canTakeActions`.
         """
         if not super().actionsAreCompatible(agent, actions):
             return False
         return agent.canTakeActions(actions)
 
     def updateObjects(self) -> None:
-        """
-        Docstring for updateObjects
+        """Update the objects in Scenic, after setup and after every step.
 
-        Read the objects' METSR states in one query, then update those objects in Scenic:
-            (1) Scenic calls this after setup and after every step
-            (2) Objects in the bubble, on a road leading into it or within boundary_dist
-                of an exit are updated every time, others every update_frequency steps
-            (3) getMetsrProperties reads the states from obj_data_cache
-            (4) step uses the same states and boundary_ids, as METSR has not ticked since
+        Cars in the bubble, on a road leading into it or within `boundary_dist` of an exit
+        are updated every time, others every `update_frequency` steps. The next `step`
+        reuses the states queried here, as METS-R does not tick in between.
         """
         self.boundary_ids = self.metsr_client.query_boundary_vehicle(self.boundary_dist)
         if self.count % self.update_frequency == 0:
@@ -756,13 +711,11 @@ class CosimSimulation(DrivingSimulation):
         self.new_objects.clear()
         super().updateObjects()
 
-    def _updateEnteringCars(self, cars: set) -> None:
+    def _updateEnteringCars(self, cars: set[Object]) -> None:
         """Update cars in Scenic which entered the bubble after `updateObjects` ran.
 
-        CARLA spawns a car where Scenic has it, so this must come first.
-
-        Args:
-            cars: Cars METS-R has stopped driving, whose states are in `obj_data_cache`.
+        CARLA spawns a car where Scenic has it, so this must come first. The states of the
+        cars must be in `obj_data_cache`.
         """
         for car in cars:
             for prop, value in self.getMetsrProperties(car, {}).items():
@@ -772,62 +725,39 @@ class CosimSimulation(DrivingSimulation):
             car._clearCaches()
 
     def getMetsrPrivateVehId(self, obj: Object) -> int:
-        """
-        Docstring for getMetsrPrivateVehId
-
-        :param obj: Cosimulation car object
-        :type obj: Scenic Object
-
-        Return unique vehicle idea
-            Generates a new ID if none exists for vehicle
-        """
+        """Get the METS-R ID of an object, assigning a new one if it has none."""
         if obj not in self.pv_id_map:
             self.pv_id_map[obj] = self.next_pv_id
             self.next_pv_id += 1
         return self.pv_id_map[obj]
 
     def tick_carla(self) -> None:
-        """
-        Docstring for tick_carla
-
-        Tick Carla client for a single step
-        """
+        """Advance CARLA by one step."""
         for _ in range(self.sim_ticks_per_carla):
             self.carla_world.tick()
 
     def tick_metsr(self) -> None:
-        """
-        Docstring for tick_metsr
-
-        Tick Metsr client for a single step
-        """
+        """Advance METS-R by one step."""
         for _ in range(self.sim_ticks_per_metsr):
             self.metsr_client.tick()
 
-    def _refresh_bubble(self, obj):
-        """Select the stored bubble of obj's road and the proposed ownership changes."""
-        anchor = bubble_utils.anchor_road(
-            self.map, obj, self.bubble_store.topology
-        )  # Road under the ego
-        bubble = self.bubble_store.get_bubble_for_anchor(anchor)  # Its precomputed bubble
-        selection = bubble_utils.classify_bubble_roads(
-            bubble, self.carla_control_roads
-        )  # Changes
-        obj.bubble = bubble.region  # The stored union of roads and intersections
-        return bubble, selection  # For taking over and releasing roads
+    def _refresh_bubble(
+        self, obj: Object
+    ) -> tuple[bubble_utils.Bubble, bubble_utils.BubbleRoadSelection]:
+        """Get the bubble of an object's road and the roads to take over and release.
+
+        Also sets the object's `bubble` to the region of the bubble.
+        """
+        anchor = bubble_utils.anchor_road(self.map, obj, self.bubble_store.topology)
+        bubble = self.bubble_store.get_bubble_for_anchor(anchor)
+        selection = bubble_utils.classify_bubble_roads(bubble, self.carla_control_roads)
+        obj.bubble = bubble.region
+        return bubble, selection
 
     def step(self) -> None:
-        """
-        Docstring for step
-
-        Step both simulators:
-            (1): Update the high fidelity region based on the ego's new locatin
-            (2): Spawn and destroy objects according to region changes
-            (3): Tick both clients and synchronize states
-        """
-        # (1): Update the high fidelity region based on the ego's new locatin
-        _, selection = self._refresh_bubble(self.ego)  # Stored bubble; sets ego.bubble
-        frozen = self.freeze_roads(selection.entering)  # METS-R roads new to the bubble
+        """Move the bubble with the ego, then advance and synchronize both simulators."""
+        _, selection = self._refresh_bubble(self.ego)
+        frozen = self.freeze_roads(selection.entering)
         # METS-R has not ticked, so updateObjects' states are current unless roads were
         # taken over or cars created since.
         if frozen or self.count == 0:
@@ -848,23 +778,20 @@ class CosimSimulation(DrivingSimulation):
         }
         if frozen:
             self._updateEnteringCars(entering)
-        # Before (2), so a car taken over loses its obstacle before CARLA spawns it
+        # Before spawning cars, so a car taken over loses its obstacle first.
         self.updateBoundaryVehicles(vehicle_data)
-        # (2): Spawn objects which METS-R has stopped driving in CARLA
-        self.update_bubble_objects(vehicle_data, entering)  # The step's METS-R states
+        self.update_bubble_objects(vehicle_data, entering)
 
-        # (3): Tick both clients and synchronize states
         self.tick_carla()
-        self.tick_metsr()  # Before the poses, so a car handed back is moved only once
-        segments = self.synchronize_clients(
-            vehicle_data
-        )  # Still current for these cars: METS-R's tick does not move them
-        released = (
-            handoff_utils.releasable_roads(  # Old roads no car driven by CARLA is on
-                selection.leaving, segments, self.metsr_connectors
-            )
+        # Before the poses, so a car handed back is moved only once.
+        self.tick_metsr()
+        # Still current for these cars: METS-R's tick does not move them.
+        segments = self.synchronize_clients(vehicle_data)
+        released = handoff_utils.releasable_roads(
+            selection.leaving, segments, self.metsr_connectors
         )
-        self.release_roads(released)  # Only after the poses, as METS-R requires
+        # After the poses, as METS-R requires.
+        self.release_roads(released)
 
         if self.render:
             self.cameraManager.render(self.display)
@@ -879,180 +806,142 @@ class CosimSimulation(DrivingSimulation):
 
         self.count += 1
 
-    def synchronize_clients(self, vehicle_data: dict) -> dict[Object, str]:
+    def synchronize_clients(
+        self, vehicle_data: dict[Object, VehicleState]
+    ) -> dict[Object, str | None]:
+        """Send METS-R the poses of the cars CARLA drives, handing back those which left.
+
+        Cars other than the ego which reach their destination are removed from CARLA.
+
+        Args:
+            vehicle_data: METS-R's state of each car, queried before METS-R ticked.
+
+        Returns:
+            The road or connector METS-R has each car still in CARLA on.
         """
-        Docstring for synchronize_clients
+        updates, segments = self._build_cosim_poses(vehicle_data)
+        segments.update(self._apply_cosim_poses(updates, vehicle_data))
 
-        :param vehicle_data: METSR's state of each object, queried this step before METSR ticks
-        :type vehicle_data: dict[Object, VehicleState]
+        for obj in list(segments):
+            if obj is not self.ego and obj in self.completed_route:
+                self.remove_bubble_object(obj)
+                del segments[obj]
+        return segments
 
-        Updates all CoSimulated object states in the METSR simulator:
-            (1) A pose carries the cosimulated road or connector the vehicle is on, so METSR's record
-                follows it, or a METSR road to hand an NPC leaving the region back
-            (2) Without a segment, METSR keeps the vehicle on the road or connector it has on record
-            (3) Vehicles reaching their destination complete their route
+    def _build_cosim_poses(
+        self, vehicle_data: dict[Object, VehicleState]
+    ) -> tuple[list[tuple[Object, CoSimPose, bool]], dict[Object, str | None]]:
+        """Build the poses to send to METS-R of the cars CARLA drives.
 
-        Returns the road or connector METSR has each vehicle still in CARLA on
+        Args:
+            vehicle_data: METS-R's state of each car, queried before METS-R ticked.
+
+        Returns:
+            Each car with its pose and whether the pose hands it back to METS-R, and the
+            road or connector METS-R has each car CARLA is still spawning on. Those cars
+            get no pose.
+
+        Raises:
+            RuntimeError: If CARLA has removed a car it drives, likely in a deadlock.
         """
-        updates, segments = self._build_cosim_poses(
-            vehicle_data
-        )  # Poses, and segments of cars still spawning
-        segments.update(
-            self._apply_cosim_poses(updates, vehicle_data)
-        )  # Segments of the cars METSR kept in CARLA
-
-        for obj in list(segments):  # Remove completed NPCs from CARLA, as METSR2
-            if (
-                obj is not self.ego and obj in self.completed_route
-            ):  # The ego stays in CARLA
-                self.remove_bubble_object(obj)  # Destroyed in CARLA
-                del segments[obj]  # No longer holds its road
-        return segments  # For releasing roads
-
-    def _build_cosim_poses(self, vehicle_data: dict) -> tuple[list, dict]:
-        """
-        Docstring for _build_cosim_poses
-
-        :param vehicle_data: METSR's state of each object, queried this step before METSR ticks
-        :type vehicle_data: dict[Object, VehicleState]
-
-        Build the pose of each vehicle CARLA drives, as METSR2:
-            (1) A vehicle CARLA has removed, likely in a deadlock, ends the run
-            (2) Vehicles CARLA is still spawning get no pose and keep the segment METSR has
-
-        Returns the (vehicle, pose, handback) of each vehicle to update, and the segment of each vehicle still spawning
-
-        :raises RuntimeError: If CARLA has removed a vehicle it drives
-        """
-        updates = []  # (vehicle, pose, handback) of each vehicle to update, in order
-        spawning = {}  # Segment METSR has each vehicle still spawning in CARLA on
+        updates = []
+        spawning = {}
         for obj in list(self.carla_actors):
             if not obj.carlaActor.is_alive:
                 raise RuntimeError(f"CARLA actor {obj} is no longer alive")
-            transform = (
-                obj.carlaActor.get_transform()
-            )  # Where CARLA has the vehicle, in one call
-            recorded = vehicle_data[
-                obj
-            ].segment  # Road or connector METSR has it on, before this update
-            location = transform.location  # Its center, in CARLA
-            if (location.x, location.y, location.z) == (
-                0,
-                0,
-                0,
-            ):  # CARLA is still spawning it
-                spawning[obj] = recorded  # Its road is still held until it moves
-                continue  # No pose yet
-            heading = utils.carlaToScenicHeading(
-                transform.rotation
-            )  # Its own heading, not its lane's
-            position = utils.carlaToScenicPosition(location)  # Its center, in Scenic
-            velocity = obj.carlaActor.get_velocity()  # Meters per second
+            transform = obj.carlaActor.get_transform()
+            recorded = vehicle_data[obj].segment
+            location = transform.location
+            # CARLA is still spawning it.
+            if (location.x, location.y, location.z) == (0, 0, 0):
+                spawning[obj] = recorded
+                continue
+            heading = utils.carlaToScenicHeading(transform.rotation)
+            position = utils.carlaToScenicPosition(location)
+            velocity = obj.carlaActor.get_velocity()
             # The point METS-R uses as the vehicle's position, so both agree on its road
             front = scenicToMETSR(position, heading, roadLevelFrontOffset(obj))
-            lane = handoff_utils.metsr_lane_under(  # METSR lane under its front, if any
-                self.lane_map,  # METSR's own lanes, not CARLA's
-                self.metsr_connectors,
-                front,
-                heading,
-                recorded,
-            )  # End of the lookup
+            lane = handoff_utils.metsr_lane_under(
+                self.lane_map, self.metsr_connectors, front, heading, recorded
+            )
             lane = handoff_utils.pose_lane(
                 lane, self.carla_control_roads, obj is self.ego
-            )  # Its cosimulated lane, a handback lane, or None; METSR picks its own lane
+            )
             handback = lane is not None and not handoff_utils.is_cosimulated(
                 lane, self.carla_control_roads
-            )  # Whether METSR drives the vehicle after this pose
-            pose = CoSimPose(  # The client's pose record
-                id=self.getMetsrPrivateVehId(obj),  # The vehicle's METSR ID
-                position=tuple(front),  # Middle of its front
-                bearing=metsrBearing(heading),  # Degrees clockwise from North
-                speed=math.hypot(
-                    velocity.x, velocity.y, velocity.z
-                ),  # Its speed in CARLA
-                segment=lane.segment if lane is not None else None,  # As chosen above
-            )  # End of the pose
-            updates.append((obj, pose, handback))  # Kept together for METSR's answer
-        return updates, spawning  # For _apply_cosim_poses, and the held roads
+            )
+            pose = CoSimPose(
+                id=self.getMetsrPrivateVehId(obj),
+                position=tuple(front),
+                bearing=metsrBearing(heading),
+                speed=math.hypot(velocity.x, velocity.y, velocity.z),
+                segment=lane.segment if lane is not None else None,
+            )
+            updates.append((obj, pose, handback))
+        return updates, spawning
 
-    def _apply_cosim_poses(self, updates: list, vehicle_data: dict) -> dict[Object, str]:
+    def _apply_cosim_poses(
+        self,
+        updates: list[tuple[Object, CoSimPose, bool]],
+        vehicle_data: dict[Object, VehicleState],
+    ) -> dict[Object, str | None]:
+        """Send poses to METS-R, then remove the cars it took back from CARLA.
+
+        Args:
+            updates: Cars, poses and handbacks from `_build_cosim_poses`.
+            vehicle_data: METS-R's state of each car, queried before METS-R ticked.
+
+        Returns:
+            The road or connector METS-R has each car still in CARLA on.
+
+        Raises:
+            METSRError: If METS-R did not take back exactly the cars handed back.
         """
-        Docstring for _apply_cosim_poses
-
-        :param updates: (vehicle, pose, handback) of each vehicle to update, from _build_cosim_poses
-        :type updates: list[tuple[Object, CoSimPose, bool]]
-        :param vehicle_data: METSR's state of each object, queried this step before METSR ticks
-        :type vehicle_data: dict[Object, VehicleState]
-
-        Send every pose to METSR in one request and apply its answers, as METSR2:
-            (1) METSR must take back exactly the NPCs handed back; any other answer ends the run
-            (2) Handed back NPCs leave CARLA
-            (3) Vehicles reaching their destination road complete their route
-
-        Returns the segment METSR has each vehicle still in CARLA on
-        """
-        segments = {}  # Road or connector METSR has each vehicle kept in CARLA on
+        segments = {}
         released = self.metsr_client.teleport_cosim_vehicle(
             [pose for _, pose, _ in updates]
-        )  # All poses in one request
-        for (obj, pose, handback), was_released in zip(
-            updates, released
-        ):  # METSR's answer for each vehicle
-            veh_data = vehicle_data[obj]  # Its METSR state, before this update
-            if (
-                was_released != handback
-            ):  # METSR must confirm exactly the handbacks, as METSR2
-                action = (
-                    "hand back" if handback else "update the pose of"
-                )  # For the message
-                raise METSRError(
-                    f"METS-R did not {action} vehicle {pose.id}"
-                )  # Ends the run
-            if handback:  # METSR drives it from now on
-                self.remove_bubble_object(obj)  # Destroyed in CARLA, back in metsr_actors
-                continue  # It no longer holds a cosimulated road
-            segment = (
-                pose.segment if pose.segment is not None else veh_data.segment
-            )  # METSR's record now
-            segments[obj] = segment  # Holds this road or connector until it leaves
-            # Reaching the destination road completes the route, as METSR2
+        )
+        for (obj, pose, handback), was_released in zip(updates, released):
+            veh_data = vehicle_data[obj]
+            if was_released != handback:
+                action = "hand back" if handback else "update the pose of"
+                raise METSRError(f"METS-R did not {action} vehicle {pose.id}")
+            if handback:
+                self.remove_bubble_object(obj)
+                continue
+            segment = pose.segment if pose.segment is not None else veh_data.segment
+            segments[obj] = segment
             if (
                 segment is not None
                 and segment == veh_data.destination
                 and obj not in self.completed_route
-            ):  # Arrived now
-                if obj is not self.ego:  # The ego is only marked complete, as METSR2
-                    self.metsr_client.reach_dest([pose.id])  # METSR cannot see it arrive
-                self._mark_route_complete(obj)  # Recorded once
-        return segments  # Merged with the spawning vehicles' segments
+            ):
+                if obj is not self.ego:
+                    # METS-R cannot see it arrive.
+                    self.metsr_client.reach_dest([pose.id])
+                self._mark_route_complete(obj)
+        return segments
 
-    def _mark_route_complete(self, obj: Object) -> None:  # As METSR2's _commit_retirement
-        """Record that a vehicle has finished its route."""  # Used by both arrival paths
-        self.completed_route[obj] = True  # Recorded once
+    def _mark_route_complete(self, obj: Object) -> None:
+        """Record that a car has finished its route."""
+        self.completed_route[obj] = True
 
-    def update_bubble_objects(self, vehicle_data: dict, entering: set) -> None:
-        """
-        Docstring for update_bubble_objects
+    def update_bubble_objects(
+        self, vehicle_data: dict[Object, VehicleState], entering: set[Object]
+    ) -> None:
+        """Create the cars which entered the bubble in CARLA.
 
-        :param vehicle_data: METSR's state of the objects queried since METSR last ticked
-        :type vehicle_data: dict[Object, VehicleState]
-        :param entering: Objects METSR has stopped driving which CARLA does not drive yet
-        :type entering: set[Object]
+        If CARLA has no room for a car, it is tried again on a later step. Cars which are
+        neither in traffic nor queued in METS-R are marked as having finished their route.
 
-        Spawn objects in CARLA which METSR has stopped driving, as METSR2:
-            (1) METSR stops driving a vehicle once it is on a road or connector given to the cosimulation
-            (2) A vehicle not in traffic has completed its route, unless it is waiting in a METSR queue;
-                checked only for vehicles whose state is in vehicle_data
-            (3) Spawning can fail if there is no room; the vehicle is then retried on a later step
-
-        Vehicles leave CARLA in synchronize_clients, once METSR has taken them back
+        Args:
+            vehicle_data: METS-R's states of cars; those without one are not checked.
+            entering: Cars METS-R has stopped driving which CARLA does not drive yet.
         """
         for obj in self.objects[1:]:
-            obj.spawn_guard = max(
-                0, obj.spawn_guard - self.sim_ticks_per_carla
-            )  # Total client ticks, always > 0
+            obj.spawn_guard = max(0, obj.spawn_guard - self.sim_ticks_per_carla)
 
-            if obj in self.completed_route:  # Finished vehicles stay out of traffic
+            if obj in self.completed_route:
                 continue
             if obj.carla_actor_flag:
                 continue
@@ -1073,33 +962,34 @@ class CosimSimulation(DrivingSimulation):
                     self.carla_actors.add(obj)
                     self.metsr_actors.discard(obj)
 
-    def updateBoundaryVehicles(self, vehicle_data: dict) -> None:
+    def updateBoundaryVehicles(self, vehicle_data: dict[Object, VehicleState]) -> None:
         """Show the cars METS-R drives just past the bubble's exits in CARLA.
 
-        These are the cars in `boundary_ids`. Each gets an obstacle in CARLA, which has no
-        physics and stays where METS-R has the car until the next step. METS-R keeps driving
-        the car, so it is not added to `carla_actors`.
+        Each car in `boundary_ids` gets an obstacle without physics, which stays where
+        METS-R has the car until the next step. METS-R keeps driving the car, so it is not
+        added to `carla_actors`.
 
         Args:
-            vehicle_data: METS-R's state of at least these cars, queried since METS-R last
-                ticked.
+            vehicle_data: METS-R's current state of at least these cars.
         """
         cars = handoff_utils.getBoundaryCars(
             self.boundary_ids, self.pv_id_map, self.carla_actors
         )
-        for car in list(self.boundary_actors):  # A copy, as removing changes it
-            if car not in cars:  # Too far along, out of traffic, or now in the bubble
+        for car in list(self.boundary_actors):
+            if car not in cars:
                 self._removeBoundaryActor(car)
         for car in cars:
-            position, heading = getMetsrCenter(vehicle_data[car], car)  # As in Scenic
+            position, heading = getMetsrCenter(vehicle_data[car], car)
             rotation = utils.scenicToCarlaRotation(Orientation._fromHeading(heading))
-            actor = self.boundary_actors.get(car)  # `None` if it is new
-            if actor is None or not actor.is_alive:  # Or if CARLA has removed it
+            actor = self.boundary_actors.get(car)
+            if actor is None or not actor.is_alive:
                 actor = self._spawnBoundaryActor(car, position, rotation)
-            location = utils.scenicToCarlaLocation(position)  # At METS-R's road level
-            if car.snapToGround:  # Use CARLA's road level instead
+            location = utils.scenicToCarlaLocation(position)
+            if car.snapToGround:
+                # CARLA's road level, instead of METS-R's.
                 location.z = self.map.get_waypoint(location).transform.location.z
-            box = actor.bounding_box  # Without physics it cannot settle onto the road
+            # Without physics it cannot settle onto the road.
+            box = actor.bounding_box
             location.z += handoff_utils.getRestingHeight(box.extent.z, box.location.z)
             actor.set_transform(carla.Transform(location, rotation))
 
@@ -1114,12 +1004,12 @@ class CosimSimulation(DrivingSimulation):
             rotation: Its rotation in CARLA.
 
         Raises:
-            SimulationCreationError: If CARLA has no room for it, which ends the run.
+            SimulationCreationError: If CARLA has no room for it.
         """
-        blueprint = utils.getBlueprint(self.blueprintLib, car)  # As the car itself
-        name = f"metsr_boundary_{self.getMetsrPrivateVehId(car)}"  # To tell it apart
+        blueprint = utils.getBlueprint(self.blueprintLib, car)
+        name = f"metsr_boundary_{self.getMetsrPrivateVehId(car)}"
         blueprint.set_attribute("role_name", name)
-        location = utils.scenicToCarlaLocation(  # Above the road, as for other cars
+        location = utils.scenicToCarlaLocation(
             position,
             world=self.carla_world,
             blueprint=car.blueprint,
@@ -1127,85 +1017,64 @@ class CosimSimulation(DrivingSimulation):
         )
         transform = carla.Transform(location, rotation)
         actor = self.carla_world.try_spawn_actor(blueprint, transform)
-        if actor is None:  # Something is in the way
+        if actor is None:
             raise SimulationCreationError(
                 f"CARLA could not show {car}, which METS-R drives, at {location}"
             )
-        self.boundary_actors[car] = actor  # At once, so that it is always cleaned up
-        actor.set_simulate_physics(False)  # Only moves when we move it
+        # At once, so that it is always cleaned up.
+        self.boundary_actors[car] = actor
+        actor.set_simulate_physics(False)
         return actor
 
     def _removeBoundaryActor(self, car: Object) -> None:
         """Remove the CARLA obstacle of a car METS-R drives."""
         actor = self.boundary_actors.pop(car)
-        if actor.is_alive:  # CARLA may have removed it already
+        if actor.is_alive:
             actor.destroy()
 
-    def freeze_roads(self, keys: list[str]) -> list[str]:  # The roads handed over
-        """
-        Docstring for freeze_roads
+    def freeze_roads(self, keys: Collection[str]) -> list[str]:
+        """Take over METS-R roads for co-simulation.
 
-        :param keys: RoadIDs for METSR indexed roads
-        :type keys: list[str]
+        Returns:
+            The roads taken over: those given, except any METS-R does not have.
 
-        Query Metsr to freeze simulation and control of given lanes, in one request
-            Any refusal ends the run
+        Raises:
+            METSRError: If METS-R refuses to hand over a road.
         """
         keys = set(keys)
         for key in keys:
             assert (
                 key not in self.carla_control_roads
             ), "Attempted to freeze already frozen lane"
-        requested = sorted(
-            key for key in keys if key in self.valid_metsr_roads
-        )  # Skip roads not recognized by metsr
-        if not requested:  # No METSR road to ask for
-            return []  # Nothing to hand over
-        blocked = self.metsr_client.set_cosim_road(
-            requested
-        )  # Roads METSR cannot hand over yet
-        if blocked:  # The run cannot continue without them
-            raise METSRError(
-                f"METS-R refused to hand over roads {blocked}"
-            )  # Ends the run
-        for key in requested:  # All were handed over
-            self.carla_control_roads[key] = True  # Keep track of frozen lanes
-        return requested  # METS-R now reports their cars as co-simulated
+        requested = sorted(key for key in keys if key in self.valid_metsr_roads)
+        if not requested:
+            return []
+        blocked = self.metsr_client.set_cosim_road(requested)
+        if blocked:
+            raise METSRError(f"METS-R refused to hand over roads {blocked}")
+        for key in requested:
+            self.carla_control_roads[key] = True
+        return requested
 
-    def release_roads(self, keys: list[str]) -> None:
-        """
-        Docstring for release_roads
+    def release_roads(self, keys: Collection[str]) -> None:
+        """Give co-simulated roads back to METS-R.
 
-        :param keys: RoadIDs for METSR indexed roads
-        :type keys: list[str]
-
-        Query Metsr to begin re-simulating and control given lanes, in one request
-            Roads METSR cannot take back yet stay frozen, and are released again on the next step
+        Roads METS-R cannot take back yet stay co-simulated.
         """
         keys = set(keys)
         for key in keys:
             assert key in self.carla_control_roads, "Attempted to release non frozen lane"
-        requested = sorted(
-            key for key in keys if key in self.valid_metsr_roads
-        )  # Skip roads not recognized by metsr
-        print(f"Freezing roads: {requested}")  # As before, now one line per request
-        if not requested:  # No METSR road to ask for
-            return  # Nothing to give back
-        blocked = self.metsr_client.release_cosim_road(
-            requested
-        )  # Roads METSR cannot take back yet
-        for key in requested:  # Each road asked for
-            if key not in blocked:  # Taken back by METSR
-                del self.carla_control_roads[key]  # Remove frozen lane from record
+        requested = sorted(key for key in keys if key in self.valid_metsr_roads)
+        print(f"Freezing roads: {requested}")
+        if not requested:
+            return
+        blocked = self.metsr_client.release_cosim_road(requested)
+        for key in requested:
+            if key not in blocked:
+                del self.carla_control_roads[key]
 
-    def destroy_carla_obj(self, obj) -> None:
-        """
-        Docstring for destroy_carla_obj
-
-        Destroys obj from CARLA simulation
-
-        :param obj: Carla object to be destroyed
-        """
+    def destroy_carla_obj(self, obj: Object) -> None:
+        """Destroy the CARLA actor of an object, if it has one."""
         if obj.carlaActor is not None:
             if isinstance(obj.carlaActor, carla.Vehicle):
                 obj.carlaActor.set_autopilot(False, self.tm.get_port())
@@ -1213,36 +1082,30 @@ class CosimSimulation(DrivingSimulation):
                 obj.cralaController.stop()
                 obj.carlaController.destroy()
             obj.carlaActor.destroy()
-            obj.carlaActor = None  # Set this to None to prevent reaccess of a previously deleted vehicle?
+            obj.carlaActor = None
 
-    def remove_bubble_object(self, obj, destroy=True) -> None:
-        """
-        Docstring for remove_bubble_object
+    def remove_bubble_object(self, obj: Object, destroy: bool = True) -> None:
+        """Stop driving a car with CARLA.
 
-        :param obj: object to be deleted
-        :type obj: Car
+        Args:
+            obj: The car.
+            destroy: Whether to also destroy its CARLA actor.
         """
-        # Add a check metsr road == matches the cars current
         if obj.isAutopilotRequested() and obj.active_autopilot:
             obj.active_autopilot = not (_utils.disable_carla_autopilot(obj, self.tm))
         if destroy:
             self.destroy_carla_obj(obj)
         obj.carla_actor_flag = False
-        self.carla_actors.remove(obj)  # Raises if absent, as the list did
-        self.metsr_actors.add(obj)  # METSR drives it again
+        self.carla_actors.remove(obj)
+        self.metsr_actors.add(obj)
 
     def destroy(self) -> None:
-        """
-        Docstring for destroy
-
-        Destroy both simulators instances i.e (METSR, CARLA)
-        """
-        for car in list(self.boundary_actors):  # First, in case a later step fails
+        # First, in case a later step fails.
+        for car in list(self.boundary_actors):
             self._removeBoundaryActor(car)
 
         verbosePrint(f"Closing METS-R visualization server")
 
-        # METSR destroy
         if self.metsr_client.verbose:
             print("Client Messages Log:")
             print("[")
@@ -1250,7 +1113,6 @@ class CosimSimulation(DrivingSimulation):
                 print(f"    {call},")
             print("]")
 
-        # "CARLA destroy"
         for obj in self.carla_actors:
             if obj.carlaActor is not None:
                 if isinstance(obj.carlaActor, carla.Vehicle):
@@ -1268,16 +1130,8 @@ class CosimSimulation(DrivingSimulation):
 
         super().destroy()
 
-    def executeActions(self, allActions: dict) -> None:
-        """Send the requests of every agent's actions to the simulator driving it.
-
-        Each action first records its request on its agent, as in Scenic. Then CARLA
-        receives the autopilot changes and controls of the cars it drives, and METS-R
-        receives the accelerations of the cars it drives, in a single request.
-
-        Args:
-            allActions: The actions each agent takes at this step.
-        """
+    def executeActions(self, allActions: dict[Object, tuple[Action, ...]]) -> None:
+        """Send the requests of every agent's actions to the simulator driving it."""
         super().executeActions(allActions)
         accelerations = {}
         for obj in self.agents:
@@ -1285,23 +1139,22 @@ class CosimSimulation(DrivingSimulation):
                 self._executeCarlaRequests(obj)
             else:
                 self._executeMetsrRequests(obj, accelerations)
-        if accelerations:  # METS-R rejects requests which have no records
+        # METS-R rejects requests which have no records.
+        if accelerations:
             self.metsr_client.control_vehicle(
                 list(accelerations), list(accelerations.values())
             )
 
     def _executeCarlaRequests(self, obj: Object) -> None:
-        """Send CARLA the autopilot change or the controls a car it drives requested.
-
-        Args:
-            obj: A car which CARLA drives.
-        """
+        """Send CARLA the autopilot change or the controls a car it drives requested."""
         requested = obj.isAutopilotRequested()
-        if obj.active_autopilot and not requested:  # Turn off first, for a smooth change
+        # Turn it off before sending controls, for a smooth change.
+        if obj.active_autopilot and not requested:
             obj.active_autopilot = not (_utils.disable_carla_autopilot(obj, self.tm))
         elif requested and not obj.active_autopilot:
             self._enableCarlaAutopilot(obj)
-            obj._control = None  # Drop this step's controls
+            # Drop this step's controls.
+            obj._control = None
         else:
             ctrl = obj._control
             if ctrl is not None:
@@ -1309,12 +1162,9 @@ class CosimSimulation(DrivingSimulation):
                 obj._control = None
 
     def _enableCarlaAutopilot(self, obj: Object) -> None:
-        """Turn on CARLA's autopilot for a car, with its last SetAutopilotAction's settings.
+        """Turn on CARLA's autopilot as a car's last `SetAutopilotAction` requested.
 
         Traffic manager settings given while METS-R drove the car take effect here.
-
-        Args:
-            obj: A car which CARLA drives and whose last SetAutopilotAction enabled it.
         """
         request = obj.autopilot_request
         if request.path is None:
@@ -1323,12 +1173,12 @@ class CosimSimulation(DrivingSimulation):
         carla_actions.SetAutopilotAction.applyTo(request, obj, self)
         obj.active_autopilot = True
 
-    def _executeMetsrRequests(self, obj: Object, accelerations: dict) -> None:
+    def _executeMetsrRequests(self, obj: Object, accelerations: dict[int, float]) -> None:
         """Send the trajectory, and collect the acceleration, of a car METS-R drives.
 
         Args:
-            obj: A car which METS-R drives.
-            accelerations: METS-R ID and acceleration of each car to control, to update.
+            obj: The car.
+            accelerations: Acceleration to send for each METS-R ID, updated in place.
         """
         vehicle_id = self.getMetsrPrivateVehId(obj)
         if obj.trajectory and not obj.trajectory_is_active:
@@ -1337,21 +1187,17 @@ class CosimSimulation(DrivingSimulation):
             )
             if metsr_trajectory:
                 self.metsr_client.update_vehicle_route(vehicle_id, metsr_trajectory)
-                obj.trajectory_is_active = True  # Sent once per trajectory
+                # Sent once per trajectory.
+                obj.trajectory_is_active = True
         if not obj.isAutopilotRequested():
             accelerations[vehicle_id] = obj.target_acceleration
 
-    def _collect_metsr_vehicle_data(self, objects: list[Object] | None = None):
-        """
-        Docstring for _collect_metsr_vehicle_data
-
-        :param objects: List of objects which data should be queried
-        :rtype objects: Scenic vehicle object
-
-        Query metsr for state infomation on vehicle's default is all vehicles
-        """
-        if objects is None:  # all objects by defualt
+    def _collect_metsr_vehicle_data(
+        self, objects: list[Object] | None = None
+    ) -> dict[Object, VehicleState]:
+        """Query METS-R's state of the given objects, by default all of them."""
+        if objects is None:
             objects = self.objects
-        obj_veh_ids = [self.getMetsrPrivateVehId(obj) for obj in objects]  # METS-R IDs
-        states = self.metsr_client.query_vehicle(obj_veh_ids)  # In the same order
-        return dict(zip(objects, states))  # The `VehicleState` of each object
+        obj_veh_ids = [self.getMetsrPrivateVehId(obj) for obj in objects]
+        states = self.metsr_client.query_vehicle(obj_veh_ids)
+        return dict(zip(objects, states))
