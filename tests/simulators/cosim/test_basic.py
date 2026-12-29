@@ -97,3 +97,9 @@ def test_background_car_unplaced(getAssetPath: Callable[[str], str]) -> None:
 def test_pickle(loadLocalScenario: Callable[..., Scenario]) -> None:
     scenario = tryPickling(loadLocalScenario("basic.scenic", mode2D=True))
     tryPickling(sampleScene(scenario, maxIterations=1000))
+
+
+@pytest.mark.parametrize("timestep", (0.05, 0.15))
+def test_bad_timestep(timestep: float) -> None:
+    with pytest.raises(ValueError, match="multiple of simTimestep"):
+        CosimSimulator(None, "", "", timestep=timestep, sim_timestep=0.1)

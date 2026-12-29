@@ -75,7 +75,7 @@ class CosimSimulator(DrivingSimulator):
         carla_port: Port CARLA is listening on.
         metsr_host: Host METS-R is running on.
         metsr_port: Port METS-R is listening on.
-        timestep: Seconds per Scenic step. ``sim_timestep`` must be a multiple of it.
+        timestep: Seconds per Scenic step. Must be a multiple of ``sim_timestep``.
         sim_timestep: Seconds per tick of METS-R, as set when starting it, and of CARLA.
             At most 0.1.
         traffic_manager_port: Port of CARLA's traffic manager; by default, 6000 above
@@ -118,20 +118,14 @@ class CosimSimulator(DrivingSimulator):
         self.timestep = timestep
         self.sim_timestep = sim_timestep
 
-        if self.timestep < self.sim_timestep:
-            if self.sim_timestep % self.timestep == 0:
-                self.sim_ticks_per_carla = int(self.sim_timestep / self.timestep)
-                self.sim_ticks_per_metsr = 1
-            else:
-                assert (
-                    False
-                ), f"Cannot correctly identify timestep with metsr tick: {self.sim_timestep} and carla tick: {self.timestep}"
-        elif self.timestep == self.sim_timestep:
-            self.sim_ticks_per_metsr = self.sim_ticks_per_carla = 1
-        else:
-            assert (
-                False
-            ), f"Invalid timestep with METSR: {sim_timestep} and CARLA: {timestep}"
+        ticks_per_step = round(timestep / sim_timestep)
+        if ticks_per_step < 1 or not math.isclose(
+            ticks_per_step * sim_timestep, timestep
+        ):
+            raise ValueError(
+                f"timestep ({timestep}) must be a multiple of simTimestep ({sim_timestep})"
+            )
+        self.sim_ticks_per_carla = self.sim_ticks_per_metsr = ticks_per_step
 
         self.map_path = map_path
 

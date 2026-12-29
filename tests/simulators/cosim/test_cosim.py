@@ -1,7 +1,7 @@
 """Tests of the co-simulation interface which need CARLA and METS-R running.
 
 Neither server is started by the tests: they are skipped unless both can be reached. METS-R
-must serve Town05 with 0.1 s ticks, and its port must be given in ``METSR_PORT``, since the
+must serve Town05 with 0.05 s ticks, and its port must be given in ``METSR_PORT``, since the
 tests reset its simulation. CARLA is used on port 2000, or on ``CARLA_PORT`` if it is set.
 """
 
@@ -24,7 +24,7 @@ from tests.utils import compileScenic, sampleScene
 
 HOST = "127.0.0.1"
 
-# CosimSimulator requires the timestep to be at most its sim_timestep, 0.05 s by default.
+# Seconds per step, and per tick of both simulators.
 TIMESTEP = 0.05
 
 # On a straight road heading North, as in the METS-R tests.
@@ -120,6 +120,7 @@ param address = '{HOST}'
 param carla_port = {carla_port}
 param metsr_port = {int(metsr_port)}
 param timestep = {TIMESTEP}
+param simTimestep = {TIMESTEP}
 param render = False
 model scenic.simulators.cosim.model
 """
