@@ -15,6 +15,8 @@ from scenic.simulators.carla.model import Vehicle, is2DMode
 
 import scenic.simulators.carla.blueprints as blueprints
 from scenic.simulators.carla.behaviors import *
+from scenic.simulators.carla.behaviors import PCLABehavior as CarlaPCLABehavior
+import scenic.simulators.carla.utils.utils as _utils
 from scenic.simulators.utils.colors import Color
 
 from .utils.CoSimActions import *
@@ -22,6 +24,7 @@ from .utils.CoSimActions import *
 from scenic.simulators.metsr.traffic_flows import *
 
 from scenic.simulators.cosim.simulator import CosimSimulator, DrivenBy
+from scenic.simulators.cosim.utils.network_utils import getCarlaPath
 
 map_town = pathlib.Path(globalParameters.map).stem
 param xml_path = pathlib.Path(globalParameters.xml_map)
@@ -182,6 +185,22 @@ behavior AutopilotBehavior(enabled = True, **kwargs):
     This replaces the CARLA model's behavior, which takes CARLA's `SetAutopilotAction`.
     """
     take SetAutopilotAction(enabled=enabled, **kwargs)
+
+behavior PCLABehavior(agent, destination=None, route=None):
+    """Drive the ego with a PCLA agent, as the CARLA model's behavior does.
+
+    With neither ``destination`` nor ``route``, the agent drives to the end of the ego's
+    METS-R trip. Both the ``timestep`` and ``simTimestep`` parameters must be 0.05.
+    """
+    sim = simulation()
+    if self._dynamicProxy is not sim.ego._dynamicProxy:
+        raise ValueError("only the ego can use PCLABehavior: other cars can leave CARLA")
+    if sim.sim_ticks_per_carla != 1:
+        raise ValueError("PCLA agents need one tick per step: set simTimestep to 0.05")
+    if destination is None and route is None:
+        end = getCarlaPath(sim.metsr_client, sim.grp, self)[-1]
+        destination = _utils.carlaToScenicPosition(end)
+    do CarlaPCLABehavior(agent, destination=destination, route=route)
 
 behavior SetAutoPilotAndWait(trajectory):
     """Follow the trajectory under autopilot."""

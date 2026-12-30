@@ -4,12 +4,32 @@ from scenic.domains.driving.behaviors import *	# use common driving behaviors
 
 try:
     from scenic.simulators.carla.actions import *
+    from scenic.simulators.carla.pcla import PCLADriver
 except ModuleNotFoundError:
     pass    # ignore; error will be caught later if user attempts to run a simulation
 
 behavior AutopilotBehavior(enabled = True, **kwargs):
     """Behavior causing a vehicle to use CARLA's built-in autopilot."""
     take SetAutopilotAction(enabled=enabled, **kwargs)
+
+behavior PCLABehavior(agent, destination=None, route=None):
+    """Behavior driving the car with the PCLA agent named ``agent`` (``<agent>_<variant>[_seed]``).
+
+    The agent follows a route from the car's position, traced along the roads either to
+    ``destination`` or through the points of ``route``: exactly one of them must be given.
+    PCLA's folder is the ``pcla_root`` global parameter, or else ``PCLA_ROOT``. Only one
+    car per scene can use this behavior, and the ``timestep`` parameter must be 0.05.
+    """
+    if (destination is None) == (route is None):
+        raise ValueError("PCLABehavior needs exactly one of destination and route")
+    if simulation().timestep != 0.05:
+        raise ValueError("PCLA agents expect 20 Hz: set the timestep parameter to 0.05")
+    driver = PCLADriver(agent, globalParameters.get("pcla_root"))
+    simulation().cleanups.append(driver.stop)
+    driver.start(simulation().client, self.carlaActor, [destination] if route is None else route)
+    while True:
+        control = driver.act()
+        take SetThrottleAction(control.throttle), SetSteerAction(control.steer), SetBrakeAction(control.brake)
 
 behavior WalkForwardBehavior(speed=0.5):
     take SetWalkingDirectionAction(self.heading), SetWalkingSpeedAction(speed)

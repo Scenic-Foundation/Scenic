@@ -151,6 +151,7 @@ class CarlaSimulation(DrivingSimulation):
             self.hybrid_physics = False
         self.total_spawned_actors = 0
         self.steps_taken = 0
+        self.cleanups = []  # functions run first in destroy, e.g. by PCLABehavior
 
         super().__init__(scene, timestep=timestep, **kwargs)
 
@@ -409,6 +410,8 @@ class CarlaSimulation(DrivingSimulation):
             return None
 
     def destroy(self):
+        for cleanup in self.cleanups:
+            cleanup()
         for obj in self.objects:
             if not hasattr(obj, "carlaActor"):
                 continue  # Remove this later -- just for CoSim testing purposes

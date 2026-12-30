@@ -267,6 +267,7 @@ class CosimSimulation(DrivingSimulation):
         **kwargs: Any,
     ) -> None:
         self.carla_client = carla_client
+        self.client = carla_client  # The name CARLA's behaviors use
         self.metsr_client = metsr_client
         self.lane_map = lane_map
         self.timestep = timestep
@@ -308,6 +309,7 @@ class CosimSimulation(DrivingSimulation):
         self.new_objects = set()  # Objects created since updateObjects last ran
         self.grp = None
         self.update_frequency = UPDATE_FREQUENCY
+        self.cleanups = []  # Functions run first in destroy, e.g. by PCLABehavior
 
         super().__init__(scene, timestep=timestep, **kwargs)
 
@@ -1093,6 +1095,8 @@ class CosimSimulation(DrivingSimulation):
         self.metsr_actors.add(obj)
 
     def destroy(self) -> None:
+        for cleanup in self.cleanups:
+            cleanup()
         # First, in case a later step fails.
         for car in list(self.boundary_actors):
             self._removeBoundaryActor(car)
@@ -1113,8 +1117,6 @@ class CosimSimulation(DrivingSimulation):
                 if isinstance(obj.carlaActor, carla.Walker):
                     obj.carlaController.stop()
                     obj.carlaController.destroy()
-                if hasattr(obj, "pcla"):
-                    obj.pcla.cleanup()
                 obj.carlaActor.destroy()
         if self.render and self.cameraManager:
             self.cameraManager.destroy_sensor()
