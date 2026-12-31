@@ -485,8 +485,9 @@ class Simulation(abc.ABC):
                 obj.lastActions = tuple()
 
             # Update agents with any objects that now have behaviors (and are not already agents)
+            knownAgents = set(self.agents)
             self.agents += [
-                obj for obj in self.objects if obj.behavior and obj not in self.agents
+                obj for obj in self.objects if obj.behavior and obj not in knownAgents
             ]
 
             # Compute the actions of the agents in this time step
