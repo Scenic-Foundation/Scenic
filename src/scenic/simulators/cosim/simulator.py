@@ -669,11 +669,7 @@ class CosimSimulation(DrivingSimulation):
 
     def getDrivingSimulator(self, obj: Object) -> DrivenBy:
         """Get the simulator driving a car at this step."""
-        # The proxy is the same for a car and for Scenic's stand-in for it.
-        car = obj._dynamicProxy
-        if any(car is actor._dynamicProxy for actor in self.carla_actors):
-            return DrivenBy.CARLA
-        return DrivenBy.METSR
+        return DrivenBy.CARLA if obj.carla_actor_flag else DrivenBy.METSR
 
     def actionsAreCompatible(self, agent: Object, actions: tuple[Action, ...]) -> bool:
         """Check whether an agent can take the given actions at this step.
@@ -944,6 +940,7 @@ class CosimSimulation(DrivingSimulation):
             veh_data = vehicle_data.get(obj)
             if veh_data is not None and veh_data.segment is None:
                 if veh_data.queued_road is None:
+                    # TODO: use VehicleState.arrived: METS-R also removes stuck cars mid-trip
                     self._mark_route_complete(obj)
                 continue
 
