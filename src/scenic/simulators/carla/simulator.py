@@ -188,16 +188,16 @@ class CarlaSimulation(DrivingSimulation):
         # Create objects.
         super().setup()
 
+        # CARLA finds the ego by its role name: give it ``rolename 'hero'``
+        if self.hybrid_physics:
+            self.tm.set_hybrid_physics_mode(True)
+            self.tm.set_hybrid_physics_radius(self.bubble_size)
+
         # Set up camera manager and collision sensor for ego
         if self.render:
             camIndex = 0
             camPosIndex = 0
             egoActor = self.objects[0].carlaActor
-            if self.hybrid_physics:
-                egoActor.role_name = "hero"
-                self.tm.set_hybrid_physics_mode(True)
-                self.tm.set_hybrid_physics_radius(self.bubble_size)
-
             self.cameraManager = visuals.CameraManager(self.world, egoActor, self.hud)
             self.cameraManager._transform_index = camPosIndex
             self.cameraManager.set_sensor(camIndex)
