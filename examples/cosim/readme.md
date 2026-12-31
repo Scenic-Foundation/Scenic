@@ -26,3 +26,12 @@ In order to run cosimulation using both METSR and Carla the user needs to supply
 To generate the associated SUMO file from an opendrive file run the following command: 
 
 ```netconvert --opendrive-files example.xodr --output-file example.net.xml --geometry.min-radius.fix --geometry.remove --opendrive.curve-resolution 1 --opendrive.import-all-lanes --output.original-names --tls.guess-signals --tls.discard-simple --tls.join```
+
+# Driving the ego with a PCLA agent
+[PCLA](https://github.com/MasoudJTehrani/PCLA) provides pretrained driving agents. `pcla.scenic` lets one drive the ego:
+1. Install PCLA and Scenic in the same environment, and download the weights of the agent, following PCLA's README.
+2. Set `PCLA_ROOT` (or the `globalParameter pcla_root`) to PCLA's folder.
+3. Start METSR with 0.05 s ticks (`sim_step_size` in its configuration). Scenic cannot detect a different value.
+4. Run `scenic examples/cosim/pcla.scenic --simulate --2d --param agent carl_carl_0`
+
+Only the ego can be driven by an agent, and `timestep` and `simTimestep` must both be 0.05.
