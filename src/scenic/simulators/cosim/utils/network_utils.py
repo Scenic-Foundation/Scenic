@@ -226,9 +226,11 @@ def build_road_mappings(
 
 
 def map_scenic_to_metsr_road(metadata: NetworkMetadata, road: Road) -> frozenset[str]:
-    """Get the METS-R roads of a Scenic road."""
+    """Get the METS-R roads of a Scenic road, if any: SUMO can lack roads in junctions."""
     road_id = str(road.id)
     mapped = metadata.roads_by_scenic.get(road_id)
+    if mapped is None and road in road.network.connectingRoads:
+        return frozenset()
     assert mapped is not None, f"Error identifying associated ID for {road_id}"
     return mapped
 
