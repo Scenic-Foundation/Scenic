@@ -38,8 +38,9 @@ param timestep = 0.1
 param simTimestep = 0.1  # Must match the METS-R server
 # Meters past an exit of the bubble within which METS-R's cars are shown in CARLA
 param boundaryDist = 6
+# Whether the result has the states and actions of every step, or only the last ones
+param keepHistory = True
 param snapToGroundDefault = is2DMode()
-param metsr_sim_dir = None
 param metsr_viz_port = 8080
 param render = True
 param verbose = False
@@ -56,7 +57,7 @@ simulator CosimSimulator(
     sim_timestep = globalParameters.simTimestep,
     bubble_size = globalParameters.bubble_size,
     boundary_dist = globalParameters.boundaryDist,
-    metsr_sim_dir = globalParameters.metsr_sim_dir,
+    keep_history = globalParameters.keepHistory,
     metsr_viz_port = globalParameters.metsr_viz_port,
     render = globalParameters.render,
     record = globalParameters.record,
