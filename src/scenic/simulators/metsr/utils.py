@@ -55,9 +55,15 @@ def metsrToScenic(position: Vector, heading: float, offset: Vector) -> Vector:
 def getMetsrCenter(state: VehicleState, obj: Object) -> tuple[Vector, float]:
     """Get the Scenic position, at road level, and heading of a car METS-R has."""
     x, y, z = state.position
-    front = Vector(x, y, z if z is not None else 0)
-    heading = math.radians(-state.bearing)
-    return metsrToScenic(front, heading, roadLevelFrontOffset(obj)), heading
+    heading = scenicHeading(state.bearing)
+    # As metsrToScenic with roadLevelFrontOffset, but on floats: this runs for every car.
+    half = obj.length / 2
+    center = Vector(
+        x + half * math.sin(heading),
+        y - half * math.cos(heading),
+        z if z is not None else 0,
+    )
+    return center, heading
 
 
 @dataclass(frozen=True)
