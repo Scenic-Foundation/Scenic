@@ -9,8 +9,9 @@ network of the map that both simulators are using. For the other parameters, see
 import pathlib
 import warnings
 
-# Set before importing CARLA's model, whose default (None) would win
+# Set before importing CARLA's model, whose defaults (None and 10) would win
 param bubble_size = 50
+param timeout = 20
 from scenic.simulators.carla.model import Vehicle, is2DMode
 
 import scenic.simulators.carla.blueprints as blueprints
@@ -41,6 +42,7 @@ param snapToGroundDefault = is2DMode()
 param metsr_sim_dir = None
 param metsr_viz_port = 8080
 param render = True
+param verbose = False
 
 simulator CosimSimulator(
     metsr_host = globalParameters.metsr_host,
@@ -57,11 +59,13 @@ simulator CosimSimulator(
     metsr_sim_dir = globalParameters.metsr_sim_dir,
     metsr_viz_port = globalParameters.metsr_viz_port,
     render = globalParameters.render,
+    record = globalParameters.record,
+    timeout = globalParameters.timeout,
+    verbose = globalParameters.verbose,
     )
 
 # Default start time is 6:00 AM
 param startTime = 6*60*60
-param verbose=False
 
 _DAY_MOD = 24*60*60
 

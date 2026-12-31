@@ -173,7 +173,7 @@ class CosimSimulator(DrivingSimulator):
         self.world.apply_settings(settings)
         verbosePrint("Map loaded in simulator.")
 
-        # self.scenario_number = 0
+        self.scenario_number = 0  # Number of simulations created
         verbosePrint("Carla was initialized correctly proceeding to Metsr")
         self.metsr_viz_port = metsr_viz_port
 
@@ -197,6 +197,7 @@ class CosimSimulator(DrivingSimulator):
                 "cannot customize timestep for individual CARLA simulations; "
                 "set timestep when creating the CarlaSimulator instead"
             )
+        self.scenario_number += 1
         return CosimSimulation(
             scene=scene,
             carla_client=self.carla_client,
@@ -210,6 +211,7 @@ class CosimSimulator(DrivingSimulator):
             boundary_dist=self.boundary_dist,
             render=self.render,
             record=self.record,
+            scenario_number=self.scenario_number,
             network_metadata=self.network_metadata,
             bubble_store=self.bubble_store,
             metsr_viz_port=self.metsr_viz_port,
@@ -240,6 +242,7 @@ class CosimSimulation(DrivingSimulation):
         sim_ticks_per_carla: CARLA ticks per step.
         sim_ticks_per_metsr: METS-R ticks per step.
         tm: CARLA's traffic manager.
+        scenario_number: Number of this simulation, used to name its recording.
         network_metadata: The `NetworkMetadata` of METS-R's map.
         bubble_store: The simulator's `BubbleStore`.
     """
@@ -258,6 +261,7 @@ class CosimSimulation(DrivingSimulation):
         tm: carla.TrafficManager,
         render: bool,
         record: str,
+        scenario_number: int,
         network_metadata: network_utils.NetworkMetadata,
         bubble_store: bubble_utils.BubbleStore,
         metsr_render_freq: int = 10,
@@ -280,6 +284,7 @@ class CosimSimulation(DrivingSimulation):
         self.carla_cameraManager = None
         self.render = render
         self.record = record
+        self.scenario_number = scenario_number
         self.cameraManager = None
 
         self.next_pv_id = 0
@@ -1071,7 +1076,7 @@ class CosimSimulation(DrivingSimulation):
             if isinstance(obj.carlaActor, carla.Vehicle):
                 obj.carlaActor.set_autopilot(False, self.tm.get_port())
             if isinstance(obj.carlaActor, carla.Walker):
-                obj.cralaController.stop()
+                obj.carlaController.stop()
                 obj.carlaController.destroy()
             obj.carlaActor.destroy()
             obj.carlaActor = None
@@ -1099,13 +1104,6 @@ class CosimSimulation(DrivingSimulation):
             self._removeBoundaryActor(car)
 
         verbosePrint(f"Closing METS-R visualization server")
-
-        if self.metsr_client.verbose:
-            print("Client Messages Log:")
-            print("[")
-            for call in self.client._messagesLog:
-                print(f"    {call},")
-            print("]")
 
         for obj in self.carla_actors:
             if obj.carlaActor is not None:
