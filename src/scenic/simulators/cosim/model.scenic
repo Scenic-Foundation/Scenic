@@ -4,14 +4,22 @@ CARLA drives the cars in a bubble around the ego, and METS-R all the others. The
 and ``xml_map`` global parameters must be the paths to the OpenDRIVE file and the SUMO
 network of the map that both simulators are using. For the other parameters, see
 `CosimSimulator`.
+
+Nothing is rendered by default. Three global parameters change this:
+
+    * ``render_carla`` opens a window with the view of a camera behind the ego.
+    * ``render_metsr`` streams all the traffic to METS-R Vis, a map viewer which runs in the
+      browser, and prints a link to it. Simulations do not wait for the viewer.
+    * ``render`` turns on both, whatever the values of the other two.
 """
 
 import pathlib
 import warnings
 
-# Set before importing CARLA's model, whose defaults (None and 10) would win
+# Set before importing CARLA's model, whose defaults (None, 10 and 1) would win
 param bubble_size = 50
 param timeout = 20
+param render = False  # Whether to turn on both of the views below
 from scenic.simulators.carla.model import Vehicle, is2DMode
 
 import scenic.simulators.carla.blueprints as blueprints
@@ -41,8 +49,10 @@ param boundaryDist = 6
 # Whether the result has the states and actions of every step, or only the last ones
 param keepHistory = True
 param snapToGroundDefault = is2DMode()
+# Whether to show the ego's camera, and the traffic in METS-R Vis (on the port given)
+param render_carla = False
+param render_metsr = False
 param metsr_viz_port = 8080
-param render = True
 param verbose = False
 
 simulator CosimSimulator(
@@ -59,7 +69,8 @@ simulator CosimSimulator(
     boundary_dist = globalParameters.boundaryDist,
     keep_history = globalParameters.keepHistory,
     metsr_viz_port = globalParameters.metsr_viz_port,
-    render = globalParameters.render,
+    render_carla = globalParameters.render or globalParameters.render_carla,
+    render_metsr = globalParameters.render or globalParameters.render_metsr,
     record = globalParameters.record,
     timeout = globalParameters.timeout,
     verbose = globalParameters.verbose,

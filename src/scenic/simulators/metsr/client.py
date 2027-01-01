@@ -12,6 +12,8 @@ from typing import Any
 from websockets.exceptions import ConnectionClosed, InvalidHandshake
 from websockets.sync.client import ClientConnection, connect
 
+from scenic.simulators.metsr.visualization import ViewerStream
+
 # Vehicle state METS-R uses for a private vehicle which has no trip.
 _NO_TRIP = -1
 
@@ -87,6 +89,8 @@ class METSRClient:
         self.timeout = timeout
         self.verbose = verbose
         self.current_tick = None  #: Number of ticks since the simulation was last reset.
+        self._viewer_stream = None
+        self._viewer_roads = []  # Roads which had vehicles in the last frame
         self._socket = self._connect(f"ws://{host}:{port}", connect_timeout)
         try:
             # METS-R does not always greet a client which reconnects, so rather than wait
@@ -102,6 +106,7 @@ class METSRClient:
             raise
 
     def close(self) -> None:
+        self.stop_viz()
         self._socket.close()
 
     def reset(self) -> None:
@@ -377,6 +382,68 @@ class METSRClient:
             for vehicle, value in zip(vehID, acc)
         ]
         self._control_vehicles("controlVeh", "set the acceleration of", vehID, records)
+
+    def start_viz(
+        self,
+        server_port: int,
+        host: str = "127.0.0.1",
+        tick_interval: int = 1,
+        step_size: float = 0.1,
+    ) -> str:
+        """Start a stream which METS-R Vis can show, returning its address.
+
+        Frames are only sent by `render`.
+
+        Args:
+            server_port: Port for the viewer to connect to.
+            host: Host for the viewer to connect to.
+            tick_interval: Ticks between calls to `render`.
+            step_size: Seconds per tick.
+        """
+        self.stop_viz()
+        roads = sorted(self.query_road()["roadIds"])
+        self._viewer_stream = ViewerStream(
+            host, server_port, roads, tick_interval, step_size
+        )
+        return self._viewer_stream.url
+
+    def render(self) -> None:
+        """Send all vehicles, and the roads they are on, to the viewers.
+
+        If no viewer is connected, this does nothing.
+        """
+        if self._viewer_stream is None or not self._viewer_stream.hasViewers():
+            return
+        fleet = self._request("onRoadVehicles")
+        private = set(fleet["privateVehicleIds"])
+        public = set(fleet["publicVehicleIds"])
+        # METS-R may not list the vehicles which the co-simulator drives as on a road.
+        for record in self._request("coSimVehicle")["data"]:
+            (private if record["isPrivate"] else public).add(record["vehicleId"])
+        # The viewer uses METS-R's internal coordinates, not those of the map file.
+        query = [
+            dict(vehicleId=vehicle, isPrivate=is_private, transformCoordinates=False)
+            for vehicles, is_private in ((private, True), (public, False))
+            for vehicle in sorted(vehicles)
+        ]
+        vehicles = self._request("vehicle", data=query)["data"]
+
+        active = [
+            record["segmentId"]
+            for record in self._request("activeRoads")["data"]
+            if record["segmentType"] == "road"
+        ]
+        # Include roads which have just emptied, so that the viewer clears them.
+        roads = sorted({*active, *self._viewer_roads})
+        self._viewer_roads = active
+        records = self.query_road(roads) if roads else []
+        self._viewer_stream.send(self.current_tick, vehicles, records)
+
+    def stop_viz(self) -> None:
+        """Stop the stream, if there is one."""
+        if self._viewer_stream is not None:
+            self._viewer_stream.close()
+            self._viewer_stream = None
 
     @staticmethod
     def _parse_vehicle(record: dict) -> VehicleState:

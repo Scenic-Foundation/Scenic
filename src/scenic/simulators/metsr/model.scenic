@@ -3,8 +3,13 @@
 This includes the road network and regions of the :obj:`scenic.domains.driving` domain (e.g.,
 ``network`` and ``road``). The ``map`` global parameter must be the path to an OpenDRIVE file
 for the same map that the METS-R server is using; see the driving domain's documentation.
+
+To watch the traffic, set the ``render_metsr`` global parameter to `True`: a link to
+METS-R Vis, a map viewer which runs in the browser, is then printed when the simulator starts.
+Simulations do not wait for the viewer, which shows the traffic from when it connects.
 """
 
+import pathlib
 import warnings
 
 from scenic.domains.driving.model import *
@@ -22,6 +27,9 @@ param metsrPort = 4000
 # Path to the SUMO network (.net.xml) which METS-R is using, as for co-simulation. This is only
 # needed to use roads as destinations.
 param xml_map = None
+# Whether to stream the traffic to METS-R Vis, and the port which the viewer connects to
+param render_metsr = False
+param metsrVizPort = 8080
 
 simulator METSRSimulator(
     host=globalParameters.metsrHost,
@@ -29,7 +37,10 @@ simulator METSRSimulator(
     timestep=globalParameters.timestep,
     sim_timestep=globalParameters.simTimestep,
     xml_map=globalParameters.xml_map,
-    verbose=globalParameters.verbose
+    verbose=globalParameters.verbose,
+    render=globalParameters.render_metsr,
+    viz_port=globalParameters.metsrVizPort,
+    map_name=pathlib.Path(globalParameters.map).stem
     )
 
 _DAY_MOD = 24*60*60

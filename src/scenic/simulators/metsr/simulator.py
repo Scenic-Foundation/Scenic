@@ -19,6 +19,7 @@ from scenic.simulators.metsr.utils import (
     scenicHeading,
     scenicToMETSR,
 )
+from scenic.simulators.metsr.visualization import getViewerURL
 
 
 class METSRSimulator(Simulator):
@@ -32,6 +33,11 @@ class METSRSimulator(Simulator):
         xml_map: Path to the SUMO network of the map. Only needed if objects have roads as
             their destinations.
         verbose: Whether to print every message sent and received.
+        render: Whether to stream the traffic to METS-R Vis, a map viewer in the browser.
+            A link to it is printed. Frames are sent once per simulated second, or once per
+            step if steps are longer.
+        viz_port: Port for the viewer to connect to.
+        map_name: Name of the map's files, to select the map in the viewer.
     """
 
     def __init__(
@@ -42,6 +48,9 @@ class METSRSimulator(Simulator):
         sim_timestep: float,
         xml_map: str | PathLike | None = None,
         verbose: bool = False,
+        render: bool = False,
+        viz_port: int = 8080,
+        map_name: str | None = None,
     ) -> None:
         super().__init__()
         self.ticks_per_step = round(timestep / sim_timestep)
@@ -54,6 +63,14 @@ class METSRSimulator(Simulator):
         self.timestep = timestep
         self.client = METSRClient(host, port, verbose=verbose)
         self.lane_map = LaneMap(self.client, xml_map)
+        self.render_interval = max(1, round(1 / timestep)) if render else None
+        if render:
+            stream_url = self.client.start_viz(
+                viz_port,
+                tick_interval=self.render_interval * self.ticks_per_step,
+                step_size=sim_timestep,
+            )
+            print(f"METS-R Vis: {getViewerURL(stream_url, map_name)}")
 
     def createSimulation(
         self, scene: Scene, *, timestep: float | None, **kwargs: Any
@@ -65,6 +82,7 @@ class METSRSimulator(Simulator):
             self.client,
             self.lane_map,
             self.ticks_per_step,
+            self.render_interval,
             timestep=self.timestep,
             **kwargs,
         )
@@ -86,11 +104,13 @@ class METSRSimulation(Simulation):
         client: METSRClient,
         lane_map: LaneMap,
         ticks_per_step: int,
+        render_interval: int | None,
         **kwargs: Any,
     ) -> None:
         self.client = client
         self.lane_map = lane_map
         self.ticks_per_step = ticks_per_step
+        self.render_interval = render_interval  # Steps between frames, if rendering
         self.next_vehicle_id = 0
         self.vehicle_ids = {}  # METS-R ID of each object
         self.front_offsets = {}  # frontOffset of each object
@@ -150,6 +170,8 @@ class METSRSimulation(Simulation):
 
     def step(self) -> None:
         self.client.tick(self.ticks_per_step)
+        if self.render_interval and self.currentTime % self.render_interval == 0:
+            self.client.render()
 
     def updateObjects(self) -> None:
         active = [obj for obj in self.objects if obj not in self.arrived]

@@ -27,6 +27,16 @@ To generate the associated SUMO file from an opendrive file run the following co
 
 ```netconvert --opendrive-files example.xodr --output-file example.net.xml --geometry.min-radius.fix --geometry.remove --opendrive.curve-resolution 1 --opendrive.import-all-lanes --output.original-names --tls.guess-signals --tls.discard-simple --tls.join```
 
+# Watching a simulation
+Nothing is rendered by default. Three global parameters change this:
+- `render_carla` opens a window with the view of a camera behind the ego.
+- `render_metsr` streams all the traffic to [METS-R Vis](https://engineering.purdue.edu/HSEES/METSRVis/), a map viewer which runs in the browser. A link which opens the map and selects the ego is printed when the simulation starts; the simulation does not wait for the viewer.
+- `render` turns on both, whatever the values of the other two.
+
+They can be set in the Scenic program (e.g. `param render_metsr = True`), or when running it, where they must be 1 or 0 since Scenic reads `False` as text: `scenic [your_file.scenic] --simulate --2d --param render_metsr 1`
+
+The browser must run on the same machine as Scenic, or have the port of the stream (`metsr_viz_port`, 8080 by default) forwarded to it. It may ask for permission to connect to devices on the local network, which the viewer needs.
+
 # Driving the ego with a PCLA agent
 [PCLA](https://github.com/MasoudJTehrani/PCLA) provides pretrained driving agents. `pcla.scenic` lets one drive the ego:
 1. Install PCLA and Scenic in the same environment, and download the weights of the agent, following PCLA's README.

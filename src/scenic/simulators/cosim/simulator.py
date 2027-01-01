@@ -3,6 +3,7 @@ import enum
 import math
 import os
 from os import PathLike
+import pathlib
 import random
 from typing import Any
 
@@ -34,6 +35,7 @@ from scenic.simulators.metsr.utils import (
     roadLevelFrontOffset,
     scenicToMETSR,
 )
+from scenic.simulators.metsr.visualization import getViewerURL
 from scenic.syntax.veneer import verbosePrint
 
 from .utils.global_route_planner import GlobalRoutePlanner
@@ -74,10 +76,13 @@ class CosimSimulator(DrivingSimulator):
             ``carla_port``.
         timeout: Seconds to wait for CARLA to reply.
         verbose: Whether to print every message sent to and received from METS-R.
-        render: Whether to show the camera view of the ego.
+        render_carla: Whether to open a window with the view of a camera behind the ego.
+        render_metsr: Whether to stream the traffic to METS-R Vis, a map viewer in the
+            browser. A link to it is printed when a simulation starts.
         record: Folder to save CARLA recordings in, or an empty string not to record.
-        metsr_viz_port: Port of the METS-R map view, which is disabled for now.
-        metsr_render_freq: Steps between updates of the METS-R map view.
+        metsr_viz_port: Port for METS-R Vis to connect to.
+        metsr_render_freq: Steps between the frames sent to METS-R Vis; by default, one
+            simulated second.
         boundary_dist: Distance past the bubble's exits, in meters, within which the cars
             METS-R drives are shown in CARLA.
         keep_history: Whether to keep the states and actions of every step for the
@@ -100,10 +105,11 @@ class CosimSimulator(DrivingSimulator):
         traffic_manager_port: int | None = None,
         timeout: float = 20,
         verbose: bool = False,
-        render: bool = True,
+        render_carla: bool = False,
+        render_metsr: bool = False,
         record: str = "",
         metsr_viz_port: int = 8765,
-        metsr_render_freq: int = 10,
+        metsr_render_freq: int | None = None,
         boundary_dist: float = 6,
         keep_history: bool = True,
     ) -> None:
@@ -124,9 +130,8 @@ class CosimSimulator(DrivingSimulator):
         self.keep_history = keep_history
         self.network_metadata = network_utils.load_network_metadata(xml_map)
         self.bubble_store = bubble_utils.BubbleStore(map_path, xml_map, bubble_size)
-        self.render = render
+        self.render_carla = render_carla
         self.record = record
-        self.metsr_render_freq = metsr_render_freq
 
         verbosePrint(f"Connection to CARLA on port {carla_port}")
         self.carla_client = carla.Client(address, carla_port)
@@ -165,16 +170,21 @@ class CosimSimulator(DrivingSimulator):
 
         self.scenario_number = 0  # Number of simulations created
         verbosePrint("Carla was initialized correctly proceeding to Metsr")
-        self.metsr_viz_port = metsr_viz_port
 
         self.metsr_client = METSRClient(host=metsr_host, port=metsr_port, verbose=verbose)
         self.lane_map = LaneMap(self.metsr_client, xml_map)
 
-        # TODO: restore the METS-R map view
-        # if self.render:
-        #     verbosePrint(f"Starting METS-R visualization server, client will timeout in 30 seconds")
-        #     self.metsr_client.start_viz(server_port=self.metsr_viz_port, startup_timeout=60)
-        #     print(f"Please connect to METS-R at port: {self.metsr_viz_port}")
+        if metsr_render_freq is None:
+            metsr_render_freq = max(1, round(1 / timestep))
+        self.metsr_render_freq = metsr_render_freq
+        self.map_name = pathlib.Path(map_path).stem
+        self.stream_url = None
+        if render_metsr:
+            self.stream_url = self.metsr_client.start_viz(
+                metsr_viz_port,
+                tick_interval=metsr_render_freq * self.sim_ticks_per_metsr,
+                step_size=sim_timestep,
+            )
 
         verbosePrint("Clients have successfully been initialized")
 
@@ -199,19 +209,19 @@ class CosimSimulator(DrivingSimulator):
             tm=self.tm,
             boundary_dist=self.boundary_dist,
             keep_history=self.keep_history,
-            render=self.render,
+            render_carla=self.render_carla,
             record=self.record,
             scenario_number=self.scenario_number,
             network_metadata=self.network_metadata,
             bubble_store=self.bubble_store,
-            metsr_viz_port=self.metsr_viz_port,
+            stream_url=self.stream_url,
+            map_name=self.map_name,
             metsr_render_freq=self.metsr_render_freq,
             **kwargs,
         )
 
     def destroy(self) -> None:
         self.bubble_store.remove()
-        # self.metsr_client.stop_viz()  # TODO: restore the METS-R map view
         self.metsr_client.close()
         super().destroy()
         settings = self.world.get_settings()
@@ -235,6 +245,8 @@ class CosimSimulation(DrivingSimulation):
         scenario_number: Number of this simulation, used to name its recording.
         network_metadata: The `NetworkMetadata` of METS-R's map.
         bubble_store: The simulator's `BubbleStore`.
+        stream_url: Address of the stream for METS-R Vis, if there is one.
+        map_name: Name of the map's files, to select the map in METS-R Vis.
     """
 
     providesOrientation = True
@@ -249,13 +261,14 @@ class CosimSimulation(DrivingSimulation):
         sim_ticks_per_carla: int,
         sim_ticks_per_metsr: int,
         tm: carla.TrafficManager,
-        render: bool,
+        render_carla: bool,
         record: str,
         scenario_number: int,
         network_metadata: network_utils.NetworkMetadata,
         bubble_store: bubble_utils.BubbleStore,
+        stream_url: str | None = None,
+        map_name: str | None = None,
         metsr_render_freq: int = 10,
-        metsr_viz_port: int = 8080,
         boundary_dist: float = 6,
         keep_history: bool = True,
         **kwargs: Any,
@@ -271,7 +284,7 @@ class CosimSimulation(DrivingSimulation):
         self.carla_world = self.carla_client.get_world()
         self.map = self.carla_world.get_map()
         self.blueprintLib = self.carla_world.get_blueprint_library()
-        self.render = render
+        self.render_carla = render_carla
         self.record = record
         self.scenario_number = scenario_number
         self.cameraManager = None
@@ -281,9 +294,9 @@ class CosimSimulation(DrivingSimulation):
         self.network_metadata = network_metadata
         self.bubble_store = bubble_store
         self.count = 0
-        self.metsr_viz_port = metsr_viz_port
+        self.stream_url = stream_url
+        self.map_name = map_name
         self.metsr_render_freq = metsr_render_freq
-        self.stream_url = f"ws://127.0.0.1:{self.metsr_viz_port}"
 
         self.boundary_dist = boundary_dist
         self.keep_history = keep_history
@@ -304,7 +317,6 @@ class CosimSimulation(DrivingSimulation):
 
     def setup(self) -> None:
         self.metsr_client.reset()
-        verbosePrint(f"Initializing METS-R visualization server")
 
         self.valid_metsr_roads = self.lane_map.roads
         self.metsr_connectors = handoff_utils.connector_roads(self.lane_map)
@@ -320,7 +332,7 @@ class CosimSimulation(DrivingSimulation):
             elif isinstance(weather, dict):
                 self.carla_world.set_weather(carla.WeatherParameters(**weather))
 
-        if self.render:
+        if self.render_carla:
             self.displayDim = (1280, 720)
             self.camTransform = 0
             pygame.init()
@@ -345,31 +357,10 @@ class CosimSimulation(DrivingSimulation):
         self.boundary_ids = self.metsr_client.query_boundary_vehicle(self.boundary_dist)
         self.updateBoundaryVehicles(self._collect_metsr_vehicle_data())
 
-        # TODO: map each map to its ID in the METS-R map view
-        self.map_id = 12
-
-        world_map_name = self.map.name
-        print(f"World map: {world_map_name}")
-        # map_keys = {
-        #     "Town01": 4,
-        #     "Town02": 5,
-        #     "Town03": 6,
-        #     "Town04": 7,
-        #     "Town05": 8,
-        #     "Town06": 9
-        # }
-
-        # TODO: restore the METS-R map view
-        # if self.render:
-        #     print(f"Creating METS-R visualization server")
-        #     build_metsr_vis_url(
-        #         viz_url="https://engineering.purdue.edu/HSEES/METSRVis/",
-        #         stream_url=self.stream_url,
-        #         map_id=self.map_id,
-        #         vehicle_id=self.getMetsrPrivateVehId(self.ego),
-        #         vehicle_type=1,
-        #     )
-        #     print(f"Connect to Server at: {self.stream_url}")
+        print(f"World map: {self.map.name}")
+        if self.stream_url:
+            ego_id = self.getMetsrPrivateVehId(self.ego)
+            print(f"METS-R Vis: {getViewerURL(self.stream_url, self.map_name, ego_id)}")
 
         for obj in self.objects:
             if isinstance(obj.carlaActor, carla.Vehicle):
@@ -378,7 +369,7 @@ class CosimSimulation(DrivingSimulation):
                 )
         self.carla_world.tick()
 
-        if self.render:
+        if self.render_carla:
             camIndex = 0
             camPosIndex = 0
             egoActor = self.objects[0].carlaActor
@@ -774,16 +765,12 @@ class CosimSimulation(DrivingSimulation):
         # After the poses, as METS-R requires.
         self.release_roads(released)
 
-        if self.render:
+        if self.render_carla:
             self.cameraManager.render(self.display)
             pygame.display.flip()
-            # TODO: restore the METS-R map view
-            # if self.count % self.metsr_render_freq == 0:
-            #     try:
-            #         self.metsr_client.render()
-            #     except Exception as e:
-            #         if self.count % 100 == 0:
-            #             print(f"Warning no registered connection to streaming client")
+        # After the poses, so that the cars CARLA drives are where they are now.
+        if self.stream_url and self.count % self.metsr_render_freq == 0:
+            self.metsr_client.render()
 
         self.count += 1
 
@@ -1081,8 +1068,6 @@ class CosimSimulation(DrivingSimulation):
         for car in list(self.boundary_actors):
             self._removeBoundaryActor(car)
 
-        verbosePrint(f"Closing METS-R visualization server")
-
         for obj in self.carla_actors:
             if obj.carlaActor is not None:
                 if isinstance(obj.carlaActor, carla.Vehicle):
@@ -1091,7 +1076,7 @@ class CosimSimulation(DrivingSimulation):
                     obj.carlaController.stop()
                     obj.carlaController.destroy()
                 obj.carlaActor.destroy()
-        if self.render and self.cameraManager:
+        if self.render_carla and self.cameraManager:
             self.cameraManager.destroy_sensor()
 
         self.carla_client.stop_recorder()
