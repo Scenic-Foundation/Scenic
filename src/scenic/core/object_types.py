@@ -16,6 +16,8 @@ property definitions and :ref:`specifier resolution`).
 
 from abc import ABC, abstractmethod
 import collections
+import functools
+import inspect
 import math
 import random
 import typing
@@ -77,7 +79,13 @@ from scenic.core.type_support import (
     toVector,
     underlyingType,
 )
-from scenic.core.utils import DefaultIdentityDict, cached_method, cached_property
+from scenic.core.utils import (
+    DefaultIdentityDict,
+    cached,
+    cached_method,
+    cached_property,
+    clearAllCaches,
+)
 from scenic.core.vectors import (
     Orientation,
     Vector,
@@ -111,6 +119,7 @@ class Constructible(Samplable):
     """
 
     _dynamicProperties = {}
+    _derivedDynamicProperties = {}
 
     def __init_subclass__(cls):
         super().__init_subclass__()
@@ -119,21 +128,6 @@ class Constructible(Samplable):
             # This class is being unpickled by value; the pickled class already was
             # transformed by __init_subclass__, so we skip it now.
             return
-
-        # Identify cached properties/methods which will need to be cleared
-        # each time step during dynamic simulations.
-        clearers = {}
-        for attr, value in cls.__dict__.items():
-            if isinstance(value, property):
-                value = value.fget
-            if clearer := getattr(value, "_scenic_cache_clearer", None):
-                clearers[attr] = clearer
-        for sc in cls.__mro__:
-            if sclearers := getattr(sc, "_cache_clearers", None):
-                for attr, clearer in sclearers.items():
-                    if attr not in clearers:
-                        clearers[attr] = clearer
-        cls._cache_clearers = clearers
 
         # Find all defaults provided by the class or its superclasses
         allDefs = collections.defaultdict(list)
@@ -148,6 +142,8 @@ class Constructible(Samplable):
         dyns = []
         finals = []
         dynFinals = {}
+        derived = {}
+        normalized = []
         for prop, defs in allDefs.items():
             primary, rest = defs[0], defs[1:]
             spec = primary.resolveFor(prop, rest)
@@ -155,12 +151,21 @@ class Constructible(Samplable):
 
             if isDynamic := any(defn.isDynamic for defn in defs):
                 dyns.append(prop)
+                # Properties which can be recomputed from other properties during a
+                # simulation, instead of being provided by the simulator.
+                if primary.dynamicValue:
+                    derived[prop] = primary.dynamicValue
+                elif primary.isFinal:
+                    derived[prop] = primary.value
+                    normalized.append(prop)
             if primary.isFinal:
                 finals.append(prop)
                 if isDynamic:
                     dynFinals[prop] = primary.value
         cls._defaults = resolvedDefs
         cls._finalProperties = frozenset(finals)
+        cls._derivedDynamicProperties = derived
+        cls._normalizedDerivedProperties = frozenset(normalized)
 
         # Determine types of dynamic properties
         dynTypes = {}
@@ -185,6 +190,23 @@ class Constructible(Samplable):
             for prop, val in cls._dynamicProperties.items()
             if prop not in cls._finalProperties
         }
+        # Simulators setting `Simulation.providesOrientation` supply `orientation`
+        # in place of the Euler angles, which are then derived from it instead.
+        # The angles may be absent, if a class has a dynamic `orientation` but no Euler
+        # angles at all (e.g. a subclass of `Point`).
+        withOrientation = dict(cls._simulatorProvidedProperties)
+        if "orientation" in dynTypes:
+            for angle in ("yaw", "pitch", "roll"):
+                withOrientation.pop(angle, None)
+            withOrientation["orientation"] = dynTypes["orientation"]
+        cls._simulatorProvidedPropertiesGivenOrientation = withOrientation
+        # The dynamic properties to derive from the provided ones each time step.
+        cls._propertiesToDerive = tuple(
+            prop for prop in derived if prop not in cls._simulatorProvidedProperties
+        )
+        cls._propertiesToDeriveGivenOrientation = tuple(
+            prop for prop in derived if prop not in withOrientation
+        )
 
         # Extract order in which to recompute dynamic final properties each time step
         if defaultValues:
@@ -214,6 +236,7 @@ class Constructible(Samplable):
         self.properties = tuple(sorted(properties.keys()))
         self._propertiesSet = set(self.properties)
         self._constProps = constProps
+        self._sampleParent = None
 
     @classmethod
     def _withProperties(cls, properties, constProps=None):
@@ -456,6 +479,38 @@ class Constructible(Samplable):
             value = valueInContext(rawVal, self)
             self._specify(self, prop, value)
 
+    def _invalidateDerivedProperties(self, givenOrientation=False):
+        """Mark derived dynamic properties as stale, to be recomputed on demand.
+
+        Used during dynamic simulations: rather than eagerly recomputing properties
+        like :prop:`orientation` which are derived from the values provided by the
+        simulator, we simply delete them, so that ``__getattr__`` below recomputes
+        them the first time (if ever) they are actually needed during this time step.
+
+        Which properties are derived depends on whether the simulator provides
+        :prop:`orientation` itself, as indicated by **givenOrientation** (see
+        `Simulation.providesOrientation`).
+        """
+        if givenOrientation:
+            props = self._propertiesToDeriveGivenOrientation
+        else:
+            props = self._propertiesToDerive
+        values = self.__dict__
+        for prop in props:
+            values.pop(prop, None)
+
+    def __getattr__(self, name):
+        # Recompute a derived dynamic property invalidated above, if this is one.
+        recomputer = type(self)._derivedDynamicProperties.get(name)
+        if recomputer is None:
+            self.__getattribute__(name)  # raise the usual AttributeError
+        value = recomputer(self)
+        if name in self._normalizedDerivedProperties:
+            self._specify(self, name, valueInContext(value, self))
+            return self.__dict__[name]
+        self.__dict__[name] = value
+        return value
+
     @classmethod
     def _specify(cls, context, prop, value):
         # Normalize types of some built-in properties
@@ -544,7 +599,9 @@ class Constructible(Samplable):
         if not needsSampling(self):
             return self
         props = {prop: value[getattr(self, prop)] for prop in self.properties}
-        return type(self)(props, constProps=self._constProps, _internal=True)
+        obj = type(self)(props, constProps=self._constProps, _internal=True)
+        obj._sampleParent = self
+        return obj
 
     def _allProperties(self):
         return {prop: getattr(self, prop) for prop in self.properties}
@@ -562,8 +619,7 @@ class Constructible(Samplable):
         return self._withProperties(props, constProps=constProps)
 
     def _clearCaches(self):
-        for clearer in self._cache_clearers.values():
-            clearer(self)
+        clearAllCaches(self)
 
     def dumpAsScenicCode(self, stream, skipConstProperties=True):
         stream.write(f"new {self.__class__.__name__}")
@@ -597,6 +653,35 @@ class Constructible(Samplable):
         else:
             allProps = "<under construction>"
         return f"{type(self).__name__}({allProps})"
+
+
+def precomputed_property(func):
+    """A @property which can be precomputed if its dependencies are not random.
+
+    Converts a function inside a subclass of `Constructible` into a method; the
+    function's arguments must correspond to the properties of the object needed
+    to compute this property. If any of those dependencies have random values,
+    this property will evaluate to `None`; otherwise it will be computed once
+    the first time it is needed and then reused across samples.
+    """
+    deps = tuple(inspect.signature(func).parameters)
+
+    @cached
+    @functools.wraps(func)
+    def method(self):
+        args = [getattr(self, prop) for prop in deps]
+        if any(needsSampling(arg) for arg in args):
+            return None
+        return func(*args)
+
+    @functools.wraps(func)
+    def wrapper(self):
+        parent = self._sampleParent or self
+        return method(parent)
+
+    wrapper._scenic_cache_clearer = method._scenic_cache_clearer
+
+    return property(wrapper)
 
 
 ## Mutators
@@ -806,10 +891,9 @@ class Point(Constructible):
 
     # Points automatically convert to Vectors when needed
     def __getattr__(self, attr):
-        if hasattr(Vector, attr):
+        if attr not in type(self)._derivedDynamicProperties and hasattr(Vector, attr):
             return getattr(self.toVector(), attr)
-        else:
-            self.__getattribute__(attr)
+        return super().__getattr__(attr)
 
 
 ## OrientedPoint
@@ -849,9 +933,26 @@ class OrientedPoint(Point):
     """
 
     _scenic_properties = {
-        "yaw": PropertyDefault((), {"dynamic"}, lambda self: 0),
-        "pitch": PropertyDefault((), {"dynamic"}, lambda self: 0),
-        "roll": PropertyDefault((), {"dynamic"}, lambda self: 0),
+        # During simulations in which the simulator provides `orientation` directly, the
+        # Euler angles are instead derived from it on demand (see `_localOrientation`).
+        "yaw": PropertyDefault(
+            (),
+            {"dynamic"},
+            lambda self: 0,
+            dynamicValue=lambda self: self._localOrientation.eulerAngles[0],
+        ),
+        "pitch": PropertyDefault(
+            (),
+            {"dynamic"},
+            lambda self: 0,
+            dynamicValue=lambda self: self._localOrientation.eulerAngles[1],
+        ),
+        "roll": PropertyDefault(
+            (),
+            {"dynamic"},
+            lambda self: 0,
+            dynamicValue=lambda self: self._localOrientation.eulerAngles[2],
+        ),
         "parentOrientation": globalOrientation,
         "orientation": PropertyDefault(
             {"yaw", "pitch", "roll", "parentOrientation"},
@@ -859,6 +960,10 @@ class OrientedPoint(Point):
             lambda self: (
                 self.parentOrientation
                 * Orientation.fromEuler(self.yaw, self.pitch, self.roll)
+            ),
+            dynamicValue=lambda self: (
+                self.parentOrientation
+                * Orientation._fromEuler(self.yaw, self.pitch, self.roll)
             ),
         ),
         # Heading is equal to orientation.yaw, which is equal to self.yaw if this OrientedPoint's
@@ -889,6 +994,21 @@ class OrientedPoint(Point):
             ("headingStdDev",), set(), lambda self: (self.headingStdDev, 0, 0)
         ),
     }
+
+    @cached_property
+    def _localOrientation(self):
+        """This object's orientation in the frame given by :prop:`parentOrientation`.
+
+        Only used during simulations, to derive the Euler angles :prop:`yaw`,
+        :prop:`pitch`, and :prop:`roll` from :prop:`orientation` on demand. Cached
+        (and cleared each time step) so that reading more than one of the angles
+        requires only a single quaternion-to-Euler conversion.
+        """
+        parent = self.parentOrientation
+        orientation = self.orientation
+        if parent == globalOrientation:
+            return orientation
+        return Orientation(parent._inverseRotation * orientation.getRotation())
 
     def __init__(self, *args, **kwargs):
         super().__init__(*args, **kwargs)
@@ -998,6 +1118,9 @@ class Object(OrientedPoint):
           Default value :scenic:`((-0.5, 0.5), (-0.5, 0.5), (-0.5, 0.5))`.
         cameraOffset (`Vector`): Position of the camera for the :keyword:`can see`
           operator, relative to the object's :prop:`position`. Default :scenic:`(0, 0, 0)`.
+        visionSensorOffset (`Vector`): Offset of the default vision sensor mount point,
+          relative to the object's :prop:`position`. Defaults to the front-center of the
+          bounding box, :scenic:`(0, self.length/2, 0)`.
         requireVisible (bool): Whether the object is required to be visible
           from the ``ego`` object. Default value ``False``.
         occluding (bool): Whether or not this object can occlude other objects. Default
@@ -1008,6 +1131,8 @@ class Object(OrientedPoint):
           An optional color (with optional alpha) property that is used by the internal
           visualizer, or possibly simulators. All values should be between 0 and 1.
           Default value ``None``
+        render (bool): Whether this object is drawn in Scenic's internal visualizer.
+          Default value ``True``. Set to ``False`` to hide the object.
         velocity (`Vector`; *dynamic*): Velocity in dynamic simulations. Default value is
           the velocity determined by :prop:`speed` and :prop:`orientation`.
         speed (float; dynamic): Speed in dynamic simulations. Default value 0.
@@ -1018,6 +1143,9 @@ class Object(OrientedPoint):
           value ``None``.
         lastActions: Tuple of :term:`actions` taken by this agent in the last time step
           (an empty tuple if the object is not an agent or this is the first time step).
+        sensors: Dict of ("name": sensor) that populate the observations field every time step
+        observations: Dict of ("name": observation) storing the latest observation of the sensor
+          with the same name
     """
 
     _scenic_properties = {
@@ -1033,12 +1161,19 @@ class Object(OrientedPoint):
         "contactTolerance": 1e-4,
         "sideComponentThresholds": ((-0.5, 0.5), (-0.5, 0.5), (-0.5, 0.5)),
         "cameraOffset": Vector(0, 0, 0),
+        "visionSensorOffset": PropertyDefault(
+            ("length",), {}, lambda self: Vector(0, self.length / 2, 0)
+        ),
         "requireVisible": False,
         "occluding": True,
         "showVisibleRegion": False,
         "color": None,
         "render": True,
-        "velocity": PropertyDefault((), {"dynamic"}, lambda self: Vector(0, 0, 0)),
+        "velocity": PropertyDefault(
+            ("speed", "orientation"),
+            {"dynamic"},
+            lambda self: Vector(0, self.speed, 0).rotatedBy(self.orientation),
+        ),
         "speed": PropertyDefault((), {"dynamic"}, lambda self: 0),
         "angularVelocity": PropertyDefault((), {"dynamic"}, lambda self: Vector(0, 0, 0)),
         "angularSpeed": PropertyDefault((), {"dynamic"}, lambda self: 0),
@@ -1046,6 +1181,9 @@ class Object(OrientedPoint):
         "lastActions": tuple(),
         # weakref to scenario which created this object, for internal use
         "_parentScenario": None,
+        # Sensor properties
+        "sensors": PropertyDefault((), {}, lambda self: {}),
+        "observations": PropertyDefault((), {"final"}, lambda self: {}),
     }
 
     def __new__(cls, *args, **kwargs):
@@ -1093,6 +1231,11 @@ class Object(OrientedPoint):
         proxy = object.__getattribute__(self, "_dynamicProxy")
         object.__delattr__(proxy, name)
 
+    def __getattr__(self, name):
+        # Derive any missing property on the proxy, so that it is stored there.
+        proxy = object.__getattribute__(self, "_dynamicProxy")
+        return super(__class__, proxy).__getattr__(name)
+
     def startDynamicSimulation(self):
         """Hook called when the object is created in a dynamic simulation.
 
@@ -1115,6 +1258,20 @@ class Object(OrientedPoint):
     def distanceTo(self, point):
         """The minimal distance from the space this object occupies to a given point"""
         return self.occupiedSpace.distanceTo(point)
+
+    @cached_method
+    def minimumDistanceTo(self, other):
+        """The minimal distance between this object and another."""
+        if not isinstance(other, Object):
+            raise TypeError(
+                f"Cannot compute minimum distance between Object and {type(other)} "
+            )
+
+        # 2D fast path
+        if self._isPlanarBox and other._isPlanarBox and self.z == other.z:
+            return self._boundingPolygon.distance(other._boundingPolygon)
+
+        return self.occupiedSpace.minimumDistanceTo(other.occupiedSpace)
 
     @cached_method
     def intersects(self, other):
@@ -1297,12 +1454,36 @@ class Object(OrientedPoint):
     @cached_property
     def occupiedSpace(self):
         """A region representing the space this object occupies"""
+        if self._sampleParent and self._sampleParent._hasStaticBounds:
+            return self._sampleParent.occupiedSpace
+
         shape = self.shape
+        scaledShape = self._scaledShape
+        if scaledShape:
+            mesh = scaledShape.mesh
+            dimensions = None  # mesh does not need to be scaled
+            convex = scaledShape.isConvex
+        else:
+            mesh = shape.mesh
+            dimensions = (self.width, self.length, self.height)
+            convex = shape.isConvex
         return MeshVolumeRegion(
-            mesh=shape.mesh,
-            dimensions=(self.width, self.length, self.height),
+            mesh=mesh,
+            dimensions=dimensions,
             position=self.position,
             rotation=self.orientation,
+            centerMesh=False,
+            _internal=True,
+            _isConvex=convex,
+            _shape=shape,
+            _scaledShape=scaledShape,
+        )
+
+    @precomputed_property
+    def _scaledShape(shape, width, length, height):
+        return MeshVolumeRegion(
+            mesh=shape.mesh,
+            dimensions=(width, length, height),
             centerMesh=False,
             _internal=True,
             _isConvex=shape.isConvex,
@@ -1322,8 +1503,9 @@ class Object(OrientedPoint):
             self.width,
             self.length,
             self.height,
+            self.mutationScale,
         )
-        return not any(needsSampling(v) for v in deps)
+        return not any(needsSampling(v) for v in deps) and self.mutationScale == 0
 
     @cached_property
     def boundingBox(self):

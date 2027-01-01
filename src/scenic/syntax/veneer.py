@@ -68,6 +68,7 @@ __all__ = (
     "ApparentHeading",
     "RelativePosition",
     "DistanceFrom",
+    "MinDistanceFrom",
     "DistancePast",
     "Follow",
     "AngleTo",
@@ -120,6 +121,9 @@ __all__ = (
     "VerifaiRange",
     "VerifaiDiscreteRange",
     "VerifaiOptions",
+    "Series",
+    "File",
+    "Files",
     # Constructible types
     "Point",
     "OrientedPoint",
@@ -199,6 +203,7 @@ from scenic.core.dynamics.guards import (
 from scenic.core.dynamics.invocables import BlockConclusion, runTryInterrupt
 from scenic.core.dynamics.scenarios import DynamicScenario
 from scenic.core.external_params import (
+    Series,
     VerifaiDiscreteRange,
     VerifaiOptions,
     VerifaiParameter,
@@ -222,6 +227,7 @@ from scenic.core.regions import (
     everywhere,
     nowhere,
 )
+from scenic.core.sensors import File, Files
 from scenic.core.shapes import (
     BoxShape,
     ConeShape,
@@ -279,6 +285,7 @@ from scenic.core.object_types import Constructible, Object2D, OrientedPoint2D, P
 import scenic.core.propositions as propositions
 from scenic.core.regions import convertToFootprint
 import scenic.core.requirements as requirements
+from scenic.core.sensors import Recorder, RecordingConfiguration
 from scenic.core.simulators import RejectSimulationException
 from scenic.core.specifiers import ModifyingSpecifier, Specifier
 from scenic.core.type_support import (
@@ -420,6 +427,8 @@ def registerObject(obj):
     elif activity > 0 or currentScenario:
         assert not evaluatingRequirement
         assert isinstance(obj, Object)
+        if currentScenario and currentScenario._isRunning:
+            raise InvalidScenarioError("tried to create an object inside a compose block")
         currentScenario._registerObject(obj)
         if currentSimulation:
             currentSimulation._createObject(obj)
@@ -482,6 +491,18 @@ def beginSimulation(sim):
     currentScenario._bindTo(sim.scene)
     _globalParameters = dict(sim.scene.params)
 
+    # If we are in 2D mode, set the global flag and replace all classes
+    # with their 2D compatibility counterparts.
+    if currentSimulation.scene.compileOptions.mode2D:
+        global mode2D, Point, OrientedPoint, Object
+        mode2D = True
+        Point = Point2D
+        OrientedPoint = OrientedPoint2D
+        Object = Object2D
+        scenic.core.object_types.Point = Point
+        scenic.core.object_types.OrientedPoint = OrientedPoint
+        scenic.core.object_types.Object = Object
+
     # rebind globals that could be referenced by behaviors to their sampled values
     for modName, (
         namespace,
@@ -494,12 +515,20 @@ def beginSimulation(sim):
 
 def endSimulation(sim):
     global currentSimulation, currentScenario, currentBehavior, runningScenarios
-    global _globalParameters
+    global _globalParameters, mode2D
     currentSimulation = None
     currentScenario = None
     runningScenarios = []
     currentBehavior = None
     _globalParameters = {}
+
+    if mode2D:
+        global Point, OrientedPoint, Object
+        mode2D = False
+        Point, OrientedPoint, Object = _originalConstructibles
+        scenic.core.object_types.Point = Point
+        scenic.core.object_types.OrientedPoint = OrientedPoint
+        scenic.core.object_types.Object = Object
 
     for modName, (
         namespace,
@@ -523,31 +552,27 @@ def executeInRequirement(scenario, boundEgo, values):
     assert activity == 0
     assert not evaluatingRequirement
     evaluatingRequirement = True
-    if currentScenario is None:
-        currentScenario = scenario
-        clearScenario = True
-    else:
-        assert currentScenario is scenario
-        clearScenario = False
-    oldEgo = currentScenario._ego
-    oldObjects = currentScenario._objects
 
-    currentScenario._objects = tuple(values[obj] for obj in currentScenario.objects)
+    with executeInScenario(scenario):
+        oldEgo = scenario._ego
+        oldObjects = scenario._objects
 
-    if boundEgo:
-        currentScenario._ego = boundEgo
-    try:
-        yield
-    except RandomControlFlowError as e:
-        # Such errors should not be possible inside a requirement, since all values
-        # should have already been sampled: something's gone wrong with our rebinding.
-        raise RuntimeError("internal error: requirement dependency not sampled") from e
-    finally:
-        evaluatingRequirement = False
-        currentScenario._ego = oldEgo
-        currentScenario._objects = oldObjects
-        if clearScenario:
-            currentScenario = None
+        scenario._objects = tuple(values[obj] for obj in scenario.objects)
+
+        if boundEgo:
+            scenario._ego = boundEgo
+        try:
+            yield
+        except RandomControlFlowError as e:
+            # Such errors should not be possible inside a requirement, since all values
+            # should have already been sampled: something's gone wrong with our rebinding.
+            raise RuntimeError(
+                "internal error: requirement dependency not sampled"
+            ) from e
+        finally:
+            evaluatingRequirement = False
+            scenario._ego = oldEgo
+            scenario._objects = oldObjects
 
 
 # Dynamic scenarios
@@ -559,11 +584,14 @@ def registerDynamicScenarioClass(cls):
 
 @contextmanager
 def executeInScenario(scenario, inheritEgo=False):
-    global currentScenario
+    global currentScenario, _globalParameters
     oldScenario = currentScenario
     if inheritEgo and oldScenario is not None:
         scenario._ego = oldScenario._ego  # inherit ego from parent
+        scenario._workspace = oldScenario._workspace
     currentScenario = scenario
+    oldParams = _globalParameters
+    _globalParameters = scenario._globalParameters
     try:
         yield
     except AttributeError as e:
@@ -578,6 +606,7 @@ def executeInScenario(scenario, inheritEgo=False):
             raise
     finally:
         currentScenario = oldScenario
+        _globalParameters = oldParams
 
 
 def prepareScenario(scenario):
@@ -765,10 +794,52 @@ def require_monitor(reqID, value, line, name):
         )
 
 
-def record(reqID, value, line, name):
+def record(reqID, value, line, name, recorder=None, period=None, delay=None):
     if not name:
         name = f"record{line}"
-    makeRequirement(requirements.RequirementType.record, reqID, value, line, name)
+    if recorder is not None:
+        if isinstance(recorder, str):
+            recorder = Recorder._forPattern(recorder)
+        if not isinstance(recorder, Recorder):
+            raise TypeError(
+                f'"record X to Y" on line {line} with Y not a str or Recorder'
+            )
+    if period is not None:
+        val, unit = period
+        if not isinstance(val, numbers.Real):
+            raise TypeError(
+                f'period of "record" statement on line {line} must be a number'
+            )
+        if val <= 0:
+            raise ValueError(
+                f'period of "record" statement on line {line} must be positive'
+            )
+        if unit == "steps" and not isinstance(val, int):
+            raise TypeError(
+                f'"record every X steps" on line {line} with X not an integer'
+            )
+    else:
+        period = (1, "steps")
+    if delay is not None:
+        val, unit = delay
+        if not isinstance(val, numbers.Real):
+            raise TypeError(
+                f'delay of "record" statement on line {line} must be a number'
+            )
+        if val < 0:
+            raise ValueError(
+                f'delay of "record" statement on line {line} must be nonnegative'
+            )
+        if unit == "steps" and not isinstance(val, int):
+            raise TypeError(
+                f'"record after X steps" on line {line} with X not an integer'
+            )
+    else:
+        delay = (0, "steps")
+    config = RecordingConfiguration(
+        name=name, recorder=recorder, period=period, delay=delay
+    )
+    makeRequirement(requirements.RequirementType.record, reqID, value, line, name, config)
 
 
 def record_initial(reqID, value, line, name):
@@ -781,22 +852,6 @@ def record_final(reqID, value, line, name):
     if not name:
         name = f"record{line}"
     makeRequirement(requirements.RequirementType.recordFinal, reqID, value, line, name)
-
-
-def require_always(reqID, req, line, name):
-    """Function implementing the 'require always' statement."""
-    if not name:
-        name = f"requirement on line {line}"
-    makeRequirement(requirements.RequirementType.requireAlways, reqID, req, line, name)
-
-
-def require_eventually(reqID, req, line, name):
-    """Function implementing the 'require eventually' statement."""
-    if not name:
-        name = f"requirement on line {line}"
-    makeRequirement(
-        requirements.RequirementType.requireEventually, reqID, req, line, name
-    )
 
 
 def terminate_when(reqID, req, line, name):
@@ -815,15 +870,13 @@ def terminate_simulation_when(reqID, req, line, name):
     )
 
 
-def makeRequirement(ty, reqID, req, line, name):
+def makeRequirement(ty, reqID, req, line, name, recConfig=None):
     if evaluatingRequirement:
         raise InvalidScenarioError(f'tried to use "{ty.value}" inside a requirement')
     elif currentBehavior is not None:
         raise InvalidScenarioError(f'"{ty.value}" inside a behavior on line {line}')
-    elif currentSimulation is not None:
-        currentScenario._addDynamicRequirement(ty, req, line, name)
-    else:  # requirement being defined at compile time
-        currentScenario._addRequirement(ty, reqID, req, line, name, 1)
+    else:
+        currentScenario._addRequirement(ty, reqID, req, line, name, 1, recConfig)
 
 
 def terminate_after(timeLimit, terminator=None):
@@ -1254,6 +1307,18 @@ def DistanceFrom(X, Y=None):
         Y, (Vector, Region), '"distance from X to Y" with Y neither a vector nor region'
     )
     return X.distanceTo(Y)
+
+
+def MinDistanceFrom(X, Y=None):
+    """The :grammar:`minimum distance from <object> [to <object>]` operator.
+
+    If the :grammar:`to <object>` is omitted, the ego is used.
+    """
+    X = toTypes(X, (Object,), '"minimum distance from X to Y" with X not an Object')
+    if Y is None:
+        Y = ego()
+    Y = toTypes(Y, (Object,), '"minimum distance from X to Y" with Y not an Object')
+    return X.minimumDistanceTo(Y)
 
 
 def DistancePast(X, Y=None):

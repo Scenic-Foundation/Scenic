@@ -43,6 +43,7 @@ from scenic.domains.driving.roads import (ManeuverType, Network, Road, Lane, Lan
 from scenic.domains.driving.actions import *
 from scenic.domains.driving.behaviors import *
 
+from scenic.core.sensors import Sensor
 from scenic.core.distributions import RejectionException
 from scenic.simulators.utils.colors import Color
 
@@ -131,6 +132,10 @@ class DrivingObject:
 
     @property
     def isVehicle(self):
+        return False
+
+    @property
+    def isPedestrian(self):
         return False
 
     @property
@@ -281,6 +286,25 @@ class Vehicle(DrivingObject):
         color (:obj:`Color` or RGB tuple): Color of the vehicle. The default value is a
             distribution derived from car color popularity statistics; see
             :obj:`Color.defaultCarColor`.
+        wheelbase: The distance between the front and rear axles of the vehicle. Default value is 0.6
+            times the length of the vehicle.
+        maxSteeringAngle: The maximum steering angle of the vehicle. The full steering range would be
+            two times this value, going from (-maxSteeringAngle, maxSteeringAngle). Default value
+            35 degrees.
+        wheelDiameter: The diameter of the *entire* wheel (including the tire). Default value is 0.7 meters.
+        trackWidth: Distance between the vehicle's wheels when pointed straight ahead. Default value
+            is 0.85 times the width of the vehicle.
+        groundClearance: The distance between the bottom of the vehicle's chassis and the ground. Default
+            value is half the wheel diameter.
+        maxSpeed: The maximum rated speed of the vehicle. Default value is 45 meters per second (~100 mph).
+            This value is not enforced by Scenic and is provided simply for other tools to reference (e.g.
+            exporting to OpenScenarioXML).
+        maxAcceleration: The maximum rated acceleration of the vehicle. Default value is 5 meters per second^2.
+            This value is not enforced by Scenic and is provided simply for other tools to reference (e.g.
+            exporting to OpenScenarioXML).
+        maxDeceleration: The maximum rated deceleration of the vehicle. Default value is 10 meters per second^2.
+            This value is not enforced by Scenic and is provided simply for other tools to reference (e.g.
+            exporting to OpenScenarioXML).
     """
     regionContainedIn: roadOrShoulder
     position: new Point on road
@@ -290,6 +314,14 @@ class Vehicle(DrivingObject):
     width: 2
     length: 4.5
     color: Color.defaultCarColor()
+    wheelbase: 0.6*self.length
+    maxSteeringAngle: 35 deg
+    wheelDiameter: 0.7
+    trackWidth: 0.85*self.width
+    groundClearance: 0.5*self.wheelDiameter
+    maxSpeed: 45
+    maxAcceleration: 5
+    maxDeceleration: 10
 
     @property
     def isVehicle(self):
@@ -316,6 +348,7 @@ class Pedestrian(DrivingObject):
         length: The default length is 0.75 m.
         color: The default color is turquoise. Pedestrian colors are not necessarily
             used by simulators, but do appear in the debugging diagram.
+        mass: Default value is 65 kg.
     """
     regionContainedIn: network.walkableRegion
     position: new Point on network.walkableRegion
@@ -324,6 +357,27 @@ class Pedestrian(DrivingObject):
     width: 0.75
     length: 0.75
     color: [0, 0.5, 1]
+    mass: 65
+
+    @property
+    def isPedestrian(self):
+        return True
+
+## Stub sensor implementations
+
+class SSSensor(Sensor):
+    def __init__(self, *args, **kwargs):
+        pass
+
+    def getObservation(self):
+        raise RuntimeError("This simulator does not support SSSensor")
+
+class RGBSensor(Sensor):
+    def __init__(self, *args, **kwargs):
+        pass
+
+    def getObservation(self):
+        raise RuntimeError("This simulator does not support RGBSensor")
 
 ## Utility functions
 
@@ -348,6 +402,18 @@ def withinDistanceToAnyObjs(vehicle, thresholdDistance):
             # this means obj==vehicle
             pass
         elif (distance from vehicle.position to obj.position) < thresholdDistance:
+            return True
+    return False
+
+def withinDistanceToAnyPedestrians(vehicle, thresholdDistance):
+    """Returns True if any visible pedestrian is within thresholdDistance of the given vehicle."""
+    objects = simulation().objects
+    for obj in objects:
+        if obj is vehicle or not isinstance(obj, Pedestrian):
+            continue
+        if not (vehicle can see obj):
+            continue
+        if (distance from obj to front of vehicle) < thresholdDistance:
             return True
     return False
 
