@@ -6,12 +6,15 @@ tests reset its simulation. CARLA is used on port 2000, or on ``CARLA_PORT`` if 
 """
 
 from collections.abc import Callable, Iterator
+import json
 import os
+import socket
 
 import pytest
 
 try:
     import carla
+    from websockets.sync.client import connect
 
     from scenic.simulators.cosim.simulator import CosimSimulator
     from scenic.simulators.metsr.client import METSRClient, METSRError
@@ -57,6 +60,16 @@ def metsrState(car):
 def metsrRoad(car):
     segment = metsrState(car).segment
     return segment if segment in simulation().valid_metsr_roads else None
+
+def driver(car):
+    sim = simulation()
+    state = metsrState(car)
+    ends = sim.metsr_connectors.get(state.segment, (state.segment,))
+    return {
+        "inBubble": any(road in sim.carla_control_roads for road in ends),
+        "metsr": state.on_road and not state.cosim_controlled,
+        "carla": car.carla_actor_flag,
+    }
 
 def backgroundRoads():
     sim = simulation()
@@ -397,23 +410,60 @@ terminate after 1 steps
 
 
 def test_background_car_enters_bubble(simulate: Callable[..., Simulation]) -> None:
-    """A car whose route leads into the bubble should be driven by CARLA there."""
+    """Once a car enters the bubble, only CARLA should drive it there."""
     simulation = simulate(
         BACKGROUND
         + f"""
 ego = new EgoCar at {EGO_START}, with behavior WaitBehavior
-bg = new BackgroundCar with origin network.elements["road27_lane0"], with destination route[0]
-record bg.route as Route
-record metsrRoad(bg) as Road
-record bg.getDrivingSimulator().name as DrivenBy
+# Outside the bubble, with all of its exits inside
+origin = network.elements["road39_lane2"]
+bg = new BackgroundCar with origin origin, with destination route[0]
+record driver(bg) as Driver
 terminate when bg in simulation().completed_route
 terminate after 1200 steps
 """
     )
-    records = simulation.result.records
-    drivers = [driver for _, driver in records["DrivenBy"]]
-    assert "CARLA" in drivers
-    assert any(route for _, route in records["Route"])
+    states = [state for _, state in simulation.result.records["Driver"]]
+    assert not states[0]["inBubble"]
+    assert any(state["inBubble"] for state in states)
+    for previous, state in zip(states, states[1:]):
+        if state["inBubble"]:
+            assert not state["metsr"]
+            # CARLA creates the car in the step after it enters.
+            assert state["carla"] or not previous["inBubble"]
+
+
+def test_render(
+    simulator: CosimSimulator,
+    simulate: Callable[..., Simulation],
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    """A viewer should get the cars of both simulators, and a link selecting the ego."""
+    with socket.create_server((HOST, 0)) as server:
+        port = server.getsockname()[1]  # Free once this is closed
+    url = simulator.metsr_client.start_viz(port)
+    monkeypatch.setattr(simulator, "stream_url", url)
+    try:
+        with connect(url) as viewer:
+            assert "manifest" in json.loads(viewer.recv(timeout=5))
+            while not simulator.metsr_client._viewer_stream.hasViewers():
+                pass
+            simulation = simulate(
+                f"""
+ego = new EgoCar at {EGO_START}
+far = new NPCCar at {FAR_START}
+record far.getDrivingSimulator().name as DrivenBy
+""",
+                maxSteps=1,
+            )
+            chunk = json.loads(viewer.recv(timeout=5))["chunk"]
+    finally:
+        simulator.metsr_client.stop_viz()
+    assert simulation.result.records["DrivenBy"][-1][1] == "METSR"
+    assert chunk["vehicleCount"] == 2
+    ego_id = simulation.getMetsrPrivateVehId(simulation.ego)
+    assert f"VehicleID={ego_id}&" in capsys.readouterr().out
 
 
 def test_background_car_stream(simulate: Callable[..., Simulation]) -> None:

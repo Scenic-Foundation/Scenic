@@ -1,9 +1,14 @@
+import json
 import math
 import os
+import socket
+import struct
 
 import pytest
 
 try:
+    from websockets.sync.client import connect
+
     from scenic.simulators.metsr.simulator import METSRSimulator
 except ModuleNotFoundError:
     pytest.skip("websockets package not installed", allow_module_level=True)
@@ -315,3 +320,24 @@ def test_reach_dest(client, simulator):
     with pytest.raises(METSRError, match="could not end the trips of vehicles"):
         client.reach_dest([1])  # No vehicle has this ID
     assert client.teleport_cosim_vehicle([]) == []  # Nothing is sent without poses
+
+
+def test_render(client: METSRClient, simulator: METSRSimulator) -> None:
+    """A viewer should get a frame with the vehicles and the roads they are on."""
+    with socket.create_server(("127.0.0.1", 0)) as server:
+        port = server.getsockname()[1]  # Free once this is closed
+    lane = laneAt(simulator, 155.06, -43.91)
+    client.generate_trip_between_roads(0, lane.source_road, "-0", 4.5)
+    client.tick()
+    url = client.start_viz(port)
+    client.render()  # Does nothing yet
+    with connect(url) as viewer:
+        manifest = json.loads(viewer.recv(timeout=5))["manifest"]
+        assert manifest["roadIdDictionary"] == sorted(client.query_road()["roadIds"])
+        while not client._viewer_stream.hasViewers():
+            pass
+        client.render()
+        assert json.loads(viewer.recv(timeout=5))["chunk"]["vehicleCount"] == 1
+        frame = viewer.recv(timeout=5)
+        assert struct.unpack_from(">i", frame, 36)[0] == client.current_tick
+    client.stop_viz()
